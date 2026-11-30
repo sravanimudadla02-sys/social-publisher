@@ -254,18 +254,20 @@ def create_app(options: dict | None = None) -> Flask:
                 'response_type': 'code',
                 'state': state_token,
             })
-            return redirect(f'https://www.facebook.com/dialog/oauth?{params}')
-
-        params = urlencode({
-            'enable_fb_login': '0',
-            'force_authentication': '1',
-            'client_id': app_id,
-            'redirect_uri': redirect_uri,
-            'response_type': 'code',
-            'scope': 'instagram_business_basic,instagram_business_content_publish',
-            'state': state_token,
-        })
-        return redirect(f'https://api.instagram.com/oauth/authorize?{params}')
+            resp = redirect(f'https://www.facebook.com/dialog/oauth?{params}')
+        else:
+            params = urlencode({
+                'enable_fb_login': '0',
+                'force_authentication': '1',
+                'client_id': app_id,
+                'redirect_uri': redirect_uri,
+                'response_type': 'code',
+                'scope': 'instagram_business_basic,instagram_business_content_publish',
+                'state': state_token,
+            })
+            resp = redirect(f'https://api.instagram.com/oauth/authorize?{params}')
+        resp.set_cookie('ig_oauth_state', state_token, max_age=600, httponly=True, samesite='Lax')
+        return resp
 
     @app.get('/auth/instagram/callback')
     def instagram_oauth_callback():
@@ -275,13 +277,17 @@ def create_app(options: dict | None = None) -> Flask:
 
         code = request.args.get('code') or ''
         state = request.args.get('state') or ''
+        cookie_state = request.cookies.get('ig_oauth_state') or ''
         with db.connect() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = 'IG_OAUTH_STATE'").fetchone()
             expected_state = row['value'] if row else ''
             conn.execute("DELETE FROM settings WHERE key = 'IG_OAUTH_STATE'")
 
-        if not code or not state or state != expected_state:
-            return redirect(f"/?auth_error={quote('Invalid or expired Instagram login state. Please try again.')}")
+        valid_state = bool(state) and (state == expected_state or state == cookie_state)
+        if not code or not valid_state:
+            resp = redirect(f"/?auth_error={quote('Invalid or expired Instagram login state. Please try again.')}")
+            resp.delete_cookie('ig_oauth_state')
+            return resp
 
         env = _effective_env(db, base_env)
         app_id = env.get('IG_APP_ID')
