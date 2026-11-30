@@ -280,6 +280,41 @@ class FlaskApiIntegrationTest(unittest.TestCase):
             self.assertEqual(res['url'], 'https://www.instagram.com/p/demo/')
             self.assertTrue(all('graph.instagram.com' in u for _, u in calls))
 
+    def test_instagram_unified_login_oauth_flow(self):
+        self.client.put('/api/config', json={
+            'values': {
+                'IG_APP_ID': '2340970453411927',
+                'IG_APP_SECRET': 'secret_xyz',
+                'IG_CONFIG_ID': '2333616257283536',
+            },
+        })
+
+        start_res = self.client.get('/auth/instagram/start')
+        self.assertEqual(start_res.status_code, 302)
+        loc = urlparse(start_res.headers['Location'])
+        self.assertEqual(loc.netloc, 'www.facebook.com')
+        qs = parse_qs(loc.query)
+        self.assertEqual(qs['client_id'], ['2340970453411927'])
+        self.assertEqual(qs['config_id'], ['2333616257283536'])
+        state_val = qs['state'][0]
+
+        tok_resp = MagicMock(ok=True)
+        tok_resp.json.return_value = {'access_token': 'EAA_unified_tok'}
+        ig_resp = MagicMock(ok=True)
+        ig_resp.json.return_value = {'data': [{'id': '178414000777', 'username': 'kim__nights'}]}
+
+        with patch('server.app.requests.get', side_effect=[tok_resp, ig_resp]):
+            cb_res = self.client.get(f'/auth/instagram/callback?code=uni_code_1&state={state_val}')
+            self.assertEqual(cb_res.status_code, 302)
+            self.assertIn('ig_connected=kim__nights', cb_res.headers['Location'])
+
+        cfg = self.client.get('/api/config').get_json()
+        self.assertEqual(cfg['mode'], 'live')
+        self.assertTrue(cfg['platforms']['instagram']['oauthConnected'])
+        self.assertTrue(cfg['platforms']['instagram']['configured'])
+        self.assertEqual(cfg['platforms']['instagram']['accountName'], '@kim__nights')
+        self.assertEqual(cfg['platforms']['instagram']['accountUrl'], 'https://www.instagram.com/kim__nights/')
+
 
 if __name__ == '__main__':
     unittest.main()

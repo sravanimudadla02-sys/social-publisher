@@ -930,12 +930,13 @@
         nameEnv: 'IG_ACCOUNT_NAME',
         urlEnv: 'IG_ACCOUNT_URL',
         apiFields: [
-          ['IG_APP_ID', 'Instagram App ID (for 1-click Instagram Login)'],
-          ['IG_APP_SECRET', 'Instagram App Secret'],
+          ['IG_APP_ID', 'Meta / Instagram App ID (for 1-click Login)'],
+          ['IG_APP_SECRET', 'Meta / Instagram App Secret'],
+          ['IG_CONFIG_ID', 'Unified Login Configuration ID (from Meta Dashboard)'],
           ['IG_LOGIN_USER_ID', 'Instagram Login User ID (auto-filled by OAuth)'],
           ['IG_USER_TOKEN', 'Instagram User Access Token (auto-filled by OAuth)'],
-          ['META_IG_USER_ID', 'Or Facebook-linked IG Business Account ID'],
-          ['META_PAGE_TOKEN', 'Or Meta Page Access Token']
+          ['META_IG_USER_ID', 'Or Unified / FB-linked IG Business Account ID'],
+          ['META_PAGE_TOKEN', 'Or Meta Page / Unified Access Token']
         ]
       },
       {

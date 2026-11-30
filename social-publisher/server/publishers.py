@@ -70,6 +70,7 @@ CONFIGURABLE_ENV_KEYS = [
     'IG_ACCOUNT_URL',
     'IG_APP_ID',
     'IG_APP_SECRET',
+    'IG_CONFIG_ID',
     'IG_USER_TOKEN',
     'IG_LOGIN_USER_ID',
     'FB_ACCOUNT_NAME',
@@ -238,7 +239,10 @@ def get_platform_config(env: dict) -> dict:
             'configured': len(missing_env) == 0,
             'missingEnv': missing_env,
             'oauthReady': bool(env.get('IG_APP_ID') and env.get('IG_APP_SECRET')) if key == 'instagram' else False,
-            'oauthConnected': bool(env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID')) if key == 'instagram' else False,
+            'oauthConnected': bool(
+                (env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'))
+                or (env.get('META_PAGE_TOKEN') and env.get('META_IG_USER_ID'))
+            ) if key == 'instagram' else False,
         }
 
     fields = {}

@@ -236,8 +236,9 @@ def create_app(options: dict | None = None) -> Flask:
         env = _effective_env(db, base_env)
         app_id = env.get('IG_APP_ID')
         app_secret = env.get('IG_APP_SECRET')
+        config_id = env.get('IG_CONFIG_ID')
         if not app_id or not app_secret:
-            msg = quote('Enter your Instagram App ID and App Secret first to use Instagram Login.')
+            msg = quote('Enter your Meta/Instagram App ID and App Secret first to use Instagram Login.')
             return redirect(f'/?auth_error={msg}')
 
         state_token = secrets.token_urlsafe(24)
@@ -245,6 +246,16 @@ def create_app(options: dict | None = None) -> Flask:
             _upsert_setting(conn, 'IG_OAUTH_STATE', state_token)
 
         redirect_uri = f'{_request_origin()}/auth/instagram/callback'
+        if config_id:
+            params = urlencode({
+                'client_id': app_id,
+                'config_id': config_id,
+                'redirect_uri': redirect_uri,
+                'response_type': 'code',
+                'state': state_token,
+            })
+            return redirect(f'https://www.facebook.com/dialog/oauth?{params}')
+
         params = urlencode({
             'enable_fb_login': '0',
             'force_authentication': '1',
@@ -275,11 +286,70 @@ def create_app(options: dict | None = None) -> Flask:
         env = _effective_env(db, base_env)
         app_id = env.get('IG_APP_ID')
         app_secret = env.get('IG_APP_SECRET')
+        config_id = env.get('IG_CONFIG_ID')
         if not app_id or not app_secret:
             return redirect(f"/?auth_error={quote('Missing IG_APP_ID or IG_APP_SECRET.')}")
 
         redirect_uri = f'{_request_origin()}/auth/instagram/callback'
         try:
+            if config_id:
+                tok_resp = requests.get(
+                    'https://graph.facebook.com/v21.0/oauth/access_token',
+                    params={
+                        'client_id': app_id,
+                        'client_secret': app_secret,
+                        'redirect_uri': redirect_uri,
+                        'code': code,
+                    },
+                    timeout=20,
+                )
+                tok_json = tok_resp.json()
+                if not tok_resp.ok or 'access_token' not in tok_json:
+                    detail = (tok_json.get('error') or {}).get('message') or tok_resp.text[:180]
+                    return redirect(f'/?auth_error={quote(detail)}')
+
+                access_token = tok_json['access_token']
+                ig_id = ''
+                username = ''
+
+                assigned = requests.get(
+                    'https://graph.facebook.com/v21.0/me/assigned_instagram_accounts',
+                    params={'fields': 'id,username', 'access_token': access_token},
+                    timeout=20,
+                ).json()
+                acct_list = assigned.get('data') or []
+                if acct_list:
+                    ig_id = str(acct_list[0].get('id') or '')
+                    username = (acct_list[0].get('username') or '').lstrip('@')
+
+                if not ig_id:
+                    pages = requests.get(
+                        'https://graph.facebook.com/v21.0/me/accounts',
+                        params={'fields': 'instagram_business_account{id,username}', 'access_token': access_token},
+                        timeout=20,
+                    ).json()
+                    for page in pages.get('data') or []:
+                        ig_obj = page.get('instagram_business_account')
+                        if ig_obj and ig_obj.get('id'):
+                            ig_id = str(ig_obj['id'])
+                            username = (ig_obj.get('username') or '').lstrip('@')
+                            break
+
+                if not ig_id:
+                    return redirect(
+                        f"/?auth_error={quote('Logged in, but no Instagram Professional account was selected or assigned. Make sure you select your Instagram account in the Meta login popup.')}"
+                    )
+
+                with db.connect() as conn:
+                    _upsert_setting(conn, 'META_PAGE_TOKEN', access_token)
+                    _upsert_setting(conn, 'META_IG_USER_ID', ig_id)
+                    if username:
+                        _upsert_setting(conn, 'IG_ACCOUNT_NAME', f'@{username}')
+                        _upsert_setting(conn, 'IG_ACCOUNT_URL', f'https://www.instagram.com/{username}/')
+                    _upsert_setting(conn, 'PUBLISH_MODE', 'live')
+
+                return redirect(f'/?ig_connected={quote(username or ig_id)}')
+
             short_resp = requests.post(
                 'https://api.instagram.com/oauth/access_token',
                 data={
