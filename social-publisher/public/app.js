@@ -70,7 +70,7 @@
     category: 'promotional',
     editingDraftId: null,
     templates: [],
-    selectedPlatforms: ['instagram'],
+    selectedPlatforms: ['instagram', 'facebook', 'gmb', 'linkedin'],
     activePreviewTab: 'all',
     image: null,
     imageOriginalName: null,
@@ -155,9 +155,9 @@
       const pCfg = state.config?.platforms?.[key] || {};
       const igLoginBtn = key === 'instagram'
         ? (pCfg.oauthConnected
-          ? '<span class="badge success" style="font-size:0.68rem">Logged In</span>'
+          ? '<span class="badge success" style="font-size:0.68rem">Live Connected</span>'
           : `<button type="button" class="plat-cfg-btn ig-login-trigger" data-oauth-ig="1">${pCfg.oauthReady ? 'Login Instagram' : 'Connect IG'}</button>`)
-        : '';
+        : (pCfg.configured ? '<span class="badge success" style="font-size:0.68rem">Live Ready</span>' : '');
       return `
         <label class="platform-card ${checked ? 'selected' : ''}">
           <input type="checkbox" value="${key}" ${checked ? 'checked' : ''}>
