@@ -2,11 +2,14 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import random
+import secrets
 import string
 import tempfile
 import time
+from urllib.parse import quote, urlencode
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, redirect, request, send_from_directory
+import requests
 from werkzeug.utils import secure_filename
 
 from .db import Database, get_default_db_path
@@ -214,6 +217,119 @@ def create_app(options: dict | None = None) -> Flask:
 
         env = _effective_env(db, base_env)
         return jsonify(get_platform_config(env))
+
+    def _request_origin() -> str:
+        proto = request.headers.get('X-Forwarded-Proto') or request.scheme
+        return f'{proto}://{request.host}'.rstrip('/')
+
+    def _upsert_setting(conn, key: str, value: str):
+        conn.execute(
+            """
+            INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+            """,
+            (key, value),
+        )
+
+    @app.get('/auth/instagram/start')
+    def instagram_oauth_start():
+        env = _effective_env(db, base_env)
+        app_id = env.get('IG_APP_ID')
+        app_secret = env.get('IG_APP_SECRET')
+        if not app_id or not app_secret:
+            msg = quote('Enter your Instagram App ID and App Secret first to use Instagram Login.')
+            return redirect(f'/?auth_error={msg}')
+
+        state_token = secrets.token_urlsafe(24)
+        with db.connect() as conn:
+            _upsert_setting(conn, 'IG_OAUTH_STATE', state_token)
+
+        redirect_uri = f'{_request_origin()}/auth/instagram/callback'
+        params = urlencode({
+            'enable_fb_login': '0',
+            'force_authentication': '1',
+            'client_id': app_id,
+            'redirect_uri': redirect_uri,
+            'response_type': 'code',
+            'scope': 'instagram_business_basic,instagram_business_content_publish',
+            'state': state_token,
+        })
+        return redirect(f'https://api.instagram.com/oauth/authorize?{params}')
+
+    @app.get('/auth/instagram/callback')
+    def instagram_oauth_callback():
+        err = request.args.get('error_description') or request.args.get('error')
+        if err:
+            return redirect(f'/?auth_error={quote(err)}')
+
+        code = request.args.get('code') or ''
+        state = request.args.get('state') or ''
+        with db.connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'IG_OAUTH_STATE'").fetchone()
+            expected_state = row['value'] if row else ''
+            conn.execute("DELETE FROM settings WHERE key = 'IG_OAUTH_STATE'")
+
+        if not code or not state or state != expected_state:
+            return redirect(f"/?auth_error={quote('Invalid or expired Instagram login state. Please try again.')}")
+
+        env = _effective_env(db, base_env)
+        app_id = env.get('IG_APP_ID')
+        app_secret = env.get('IG_APP_SECRET')
+        if not app_id or not app_secret:
+            return redirect(f"/?auth_error={quote('Missing IG_APP_ID or IG_APP_SECRET.')}")
+
+        redirect_uri = f'{_request_origin()}/auth/instagram/callback'
+        try:
+            short_resp = requests.post(
+                'https://api.instagram.com/oauth/access_token',
+                data={
+                    'client_id': app_id,
+                    'client_secret': app_secret,
+                    'grant_type': 'authorization_code',
+                    'redirect_uri': redirect_uri,
+                    'code': code,
+                },
+                timeout=20,
+            )
+            short_json = short_resp.json()
+            if not short_resp.ok or 'access_token' not in short_json:
+                detail = short_json.get('error_message') or short_resp.text[:160]
+                return redirect(f'/?auth_error={quote(detail)}')
+
+            short_token = short_json['access_token']
+            long_resp = requests.get(
+                'https://graph.instagram.com/access_token',
+                params={
+                    'grant_type': 'ig_exchange_token',
+                    'client_secret': app_secret,
+                    'access_token': short_token,
+                },
+                timeout=20,
+            )
+            long_json = long_resp.json()
+            access_token = long_json.get('access_token') or short_token
+
+            me_resp = requests.get(
+                'https://graph.instagram.com/v21.0/me',
+                params={'fields': 'user_id,username', 'access_token': access_token},
+                timeout=20,
+            )
+            me_json = me_resp.json()
+            ig_user_id = str(me_json.get('user_id') or me_json.get('id') or short_json.get('user_id') or '')
+            username = (me_json.get('username') or '').lstrip('@')
+
+            with db.connect() as conn:
+                _upsert_setting(conn, 'IG_USER_TOKEN', access_token)
+                if ig_user_id:
+                    _upsert_setting(conn, 'IG_LOGIN_USER_ID', ig_user_id)
+                if username:
+                    _upsert_setting(conn, 'IG_ACCOUNT_NAME', f'@{username}')
+                    _upsert_setting(conn, 'IG_ACCOUNT_URL', f'https://www.instagram.com/{username}/')
+                _upsert_setting(conn, 'PUBLISH_MODE', 'live')
+
+            return redirect(f'/?ig_connected={quote(username or ig_user_id)}')
+        except Exception as exc:
+            return redirect(f'/?auth_error={quote(str(exc))}')
 
     @app.get('/api/templates')
     def list_templates():

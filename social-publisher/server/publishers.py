@@ -68,6 +68,10 @@ CONFIGURABLE_ENV_KEYS = [
     'PUBLIC_BASE_URL',
     'IG_ACCOUNT_NAME',
     'IG_ACCOUNT_URL',
+    'IG_APP_ID',
+    'IG_APP_SECRET',
+    'IG_USER_TOKEN',
+    'IG_LOGIN_USER_ID',
     'FB_ACCOUNT_NAME',
     'FB_ACCOUNT_URL',
     'GMB_ACCOUNT_NAME',
@@ -88,6 +92,8 @@ CONFIGURABLE_ENV_KEYS = [
 ]
 
 SECRET_KEYS = {
+    'IG_APP_SECRET',
+    'IG_USER_TOKEN',
     'META_PAGE_TOKEN',
     'LINKEDIN_TOKEN',
     'GOOGLE_CLIENT_SECRET',
@@ -214,7 +220,10 @@ def get_platform_config(env: dict) -> dict:
 
     platforms = {}
     for key, meta in PLATFORM_META.items():
-        missing_env = [k for k in meta['requiredEnv'] if not env.get(k)]
+        if key == 'instagram' and env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'):
+            missing_env = []
+        else:
+            missing_env = [k for k in meta['requiredEnv'] if not env.get(k)]
         account_name = env.get(meta['accountNameEnv']) or meta['defaultAccountName']
         raw_url = env.get(meta['accountUrlEnv']) or ''
         account_url = raw_url if is_valid_http_url(raw_url) else meta['defaultAccountUrl']
@@ -228,6 +237,8 @@ def get_platform_config(env: dict) -> dict:
             'requiresImage': meta['requiresImage'],
             'configured': len(missing_env) == 0,
             'missingEnv': missing_env,
+            'oauthReady': bool(env.get('IG_APP_ID') and env.get('IG_APP_SECRET')) if key == 'instagram' else False,
+            'oauthConnected': bool(env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID')) if key == 'instagram' else False,
         }
 
     fields = {}
@@ -347,19 +358,28 @@ def _ensure_jpeg_for_instagram(post: dict, base_url: str) -> str:
 
 
 def _publish_instagram(post: dict, env: dict) -> dict:
-    _require_env(env, 'META_IG_USER_ID', 'META_PAGE_TOKEN')
+    use_ig_login = bool(env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'))
+    if use_ig_login:
+        ig_user_id = env['IG_LOGIN_USER_ID']
+        token = env['IG_USER_TOKEN']
+        graph_host = 'https://graph.instagram.com/v21.0'
+    else:
+        _require_env(env, 'META_IG_USER_ID', 'META_PAGE_TOKEN')
+        ig_user_id = env['META_IG_USER_ID']
+        token = env['META_PAGE_TOKEN']
+        graph_host = 'https://graph.facebook.com/v21.0'
+
     image_url = post.get('image_url')
     if not image_url or not is_public_url(image_url):
         raise RuntimeError(
-            'Instagram Graph API requires a publicly reachable PUBLIC_BASE_URL (e.g. ngrok or production domain) to fetch the image.'
+            'Instagram API requires a publicly reachable PUBLIC_BASE_URL (e.g. your Vercel URL or cloudflared/ngrok tunnel) to fetch the image.'
         )
 
     base_public = image_url.rsplit('/uploads/', 1)[0] if '/uploads/' in image_url else ''
     if base_public:
         image_url = _ensure_jpeg_for_instagram(post, base_public)
 
-    token = env['META_PAGE_TOKEN']
-    base = f"https://graph.facebook.com/v21.0/{env['META_IG_USER_ID']}"
+    base = f'{graph_host}/{ig_user_id}'
     container, _ = _call_api('POST', f'{base}/media', data={
         'image_url': image_url,
         'caption': post.get('text', ''),
@@ -370,7 +390,7 @@ def _publish_instagram(post: dict, env: dict) -> dict:
     for _ in range(6):
         status_data, _ = _call_api(
             'GET',
-            f'https://graph.facebook.com/v21.0/{creation_id}',
+            f'{graph_host}/{creation_id}',
             params={'fields': 'status_code,status', 'access_token': token},
         )
         code = status_data.get('status_code')
@@ -390,7 +410,7 @@ def _publish_instagram(post: dict, env: dict) -> dict:
     try:
         info, _ = _call_api(
             'GET',
-            f'https://graph.facebook.com/v21.0/{media_id}',
+            f'{graph_host}/{media_id}',
             params={'fields': 'permalink', 'access_token': token},
         )
         if info.get('permalink'):

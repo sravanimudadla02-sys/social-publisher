@@ -3,12 +3,14 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
 from server.app import create_app
 from server.db import get_default_db_path
-from server.publishers import _ensure_jpeg_for_instagram, extract_metadata, get_platform_config, to_text, validate_post
+from server.publishers import _ensure_jpeg_for_instagram, _publish_instagram, extract_metadata, get_platform_config, to_text, validate_post
 
 
 class PublishersUnitTest(unittest.TestCase):
@@ -219,6 +221,64 @@ class FlaskApiIntegrationTest(unittest.TestCase):
         del_res = self.client.delete(f"/api/posts/{post['id']}")
         self.assertEqual(del_res.status_code, 200)
         self.assertEqual(len(self.client.get('/api/posts').get_json()), 0)
+
+    def test_instagram_oauth_flow_and_graph_instagram_publish(self):
+        self.client.put('/api/config', json={
+            'values': {
+                'IG_APP_ID': 'ig_app_123',
+                'IG_APP_SECRET': 'ig_secret_456',
+            },
+        })
+
+        start_res = self.client.get('/auth/instagram/start')
+        self.assertEqual(start_res.status_code, 302)
+        loc = urlparse(start_res.headers['Location'])
+        self.assertEqual(loc.netloc, 'api.instagram.com')
+        qs = parse_qs(loc.query)
+        self.assertEqual(qs['client_id'], ['ig_app_123'])
+        state_val = qs['state'][0]
+
+        short_resp = MagicMock(ok=True)
+        short_resp.json.return_value = {'access_token': 'short_tok', 'user_id': '178414000999'}
+        long_resp = MagicMock(ok=True)
+        long_resp.json.return_value = {'access_token': 'long_tok_9876'}
+        me_resp = MagicMock(ok=True)
+        me_resp.json.return_value = {'user_id': '178414000999', 'username': 'myshop_ig'}
+
+        with patch('server.app.requests.post', return_value=short_resp), \
+             patch('server.app.requests.get', side_effect=[long_resp, me_resp]):
+            cb_res = self.client.get(f'/auth/instagram/callback?code=auth_code_1&state={state_val}')
+            self.assertEqual(cb_res.status_code, 302)
+            self.assertIn('ig_connected=myshop_ig', cb_res.headers['Location'])
+
+        cfg = self.client.get('/api/config').get_json()
+        self.assertEqual(cfg['mode'], 'live')
+        self.assertTrue(cfg['platforms']['instagram']['oauthConnected'])
+        self.assertTrue(cfg['platforms']['instagram']['configured'])
+        self.assertEqual(cfg['platforms']['instagram']['accountName'], '@myshop_ig')
+        self.assertEqual(cfg['platforms']['instagram']['accountUrl'], 'https://www.instagram.com/myshop_ig/')
+
+        # Verify _publish_instagram targets graph.instagram.com when IG_USER_TOKEN is active
+        calls = []
+
+        def fake_call_api(method, url, **kwargs):
+            calls.append((method, url))
+            if url.endswith('/media'):
+                return {'id': 'creation_1'}, {}
+            if 'creation_1' in url:
+                return {'status_code': 'FINISHED'}, {}
+            if url.endswith('/media_publish'):
+                return {'id': 'media_99'}, {}
+            return {'permalink': 'https://www.instagram.com/p/demo/'}, {}
+
+        with patch('server.publishers._call_api', side_effect=fake_call_api):
+            res = _publish_instagram(
+                {'text': 'Hello IG', 'image_url': 'https://demo.example.com/uploads/pic.jpg'},
+                {'IG_USER_TOKEN': 'long_tok_9876', 'IG_LOGIN_USER_ID': '178414000999'},
+            )
+            self.assertEqual(res['id'], 'media_99')
+            self.assertEqual(res['url'], 'https://www.instagram.com/p/demo/')
+            self.assertTrue(all('graph.instagram.com' in u for _, u in calls))
 
 
 if __name__ == '__main__':

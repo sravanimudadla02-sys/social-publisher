@@ -152,6 +152,12 @@
       const over = textLen > p.maxChars;
       const missingImg = key === 'instagram' && checked && !state.image;
       const acct = getAccountInfo(key);
+      const pCfg = state.config?.platforms?.[key] || {};
+      const igLoginBtn = key === 'instagram'
+        ? (pCfg.oauthConnected
+            ? '<span class="badge success" style="font-size:0.68rem">Logged In</span>'
+            : `<button type="button" class="plat-cfg-btn ig-login-trigger" data-oauth-ig="1">${pCfg.oauthReady ? 'Login Instagram' : 'Connect IG'}</button>`)
+        : '';
       return `
         <label class="platform-card ${checked ? 'selected' : ''}">
           <input type="checkbox" value="${key}" ${checked ? 'checked' : ''}>
@@ -159,6 +165,7 @@
           <div class="platform-body">
             <div class="platform-title">
               <span>${p.name}</span>
+              ${igLoginBtn}
             </div>
             <div class="platform-hint">${p.hint}</div>
             <div class="platform-meter ${over || missingImg ? 'over' : ''}">
@@ -199,6 +206,14 @@
       btn.onclick = e => {
         e.preventDefault();
         e.stopPropagation();
+        if (btn.dataset.oauthIg) {
+          if (state.config?.platforms?.instagram?.oauthReady) {
+            window.location.href = '/auth/instagram/start';
+          } else {
+            openConfigModal('instagram');
+          }
+          return;
+        }
         openConfigModal(btn.dataset.cfgPlatform);
       };
     });
@@ -874,8 +889,12 @@
         nameEnv: 'IG_ACCOUNT_NAME',
         urlEnv: 'IG_ACCOUNT_URL',
         apiFields: [
-          ['META_IG_USER_ID', 'Instagram Business Account ID'],
-          ['META_PAGE_TOKEN', 'Meta Page Access Token (shared with Facebook)']
+          ['IG_APP_ID', 'Instagram App ID (for 1-click Instagram Login)'],
+          ['IG_APP_SECRET', 'Instagram App Secret'],
+          ['IG_LOGIN_USER_ID', 'Instagram Login User ID (auto-filled by OAuth)'],
+          ['IG_USER_TOKEN', 'Instagram User Access Token (auto-filled by OAuth)'],
+          ['META_IG_USER_ID', 'Or Facebook-linked IG Business Account ID'],
+          ['META_PAGE_TOKEN', 'Or Meta Page Access Token']
         ]
       },
       {
@@ -951,6 +970,16 @@
                 <label for="cfg-profile-${sec.key}">Profile Handle or Link</label>
                 <input id="cfg-profile-${sec.key}" data-profile-for="${sec.key}" type="text" value="${esc(savedProfile)}" placeholder="${esc(sec.placeholder)}">
               </div>
+              ${sec.key === 'instagram' ? `
+                <div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <span style="font-size:0.76rem;color:var(--ink-light)">
+                    ${pMeta.oauthConnected ? 'Connected via Instagram OAuth' : `OAuth Redirect URI: <code>${esc(window.location.origin)}/auth/instagram/callback</code>`}
+                  </span>
+                  <button type="button" id="ig-oauth-btn" class="btn btn-secondary btn-sm">
+                    ${pMeta.oauthReady ? (pMeta.oauthConnected ? 'Reconnect Instagram Login' : 'Login with Instagram') : 'Save App ID/Secret &amp; Login'}
+                  </button>
+                </div>
+              ` : ''}
             </div>
           `;
         }).join('')}
@@ -991,8 +1020,8 @@
     `;
 
     $('cancel-config-btn').onclick = () => $('config-modal').classList.add('hide');
-    $('config-form').onsubmit = async e => {
-      e.preventDefault();
+
+    const saveConfigFromForm = async () => {
       const values = {};
 
       platformSections.forEach(sec => {
@@ -1019,6 +1048,28 @@
       });
       if (res.ok) {
         await Promise.all([loadConfig(), loadHealth()]);
+      }
+      return res.ok;
+    };
+
+    const igOAuthBtn = $('ig-oauth-btn');
+    if (igOAuthBtn) {
+      igOAuthBtn.onclick = async () => {
+        await saveConfigFromForm();
+        if (state.config?.platforms?.instagram?.oauthReady) {
+          window.location.href = '/auth/instagram/start';
+        } else {
+          const adv = document.querySelector('#config-form details.sandbox-helper');
+          if (adv) adv.open = true;
+          const appInput = $('cfg-IG_APP_ID');
+          if (appInput) appInput.focus();
+        }
+      };
+    }
+
+    $('config-form').onsubmit = async e => {
+      e.preventDefault();
+      if (await saveConfigFromForm()) {
         $('config-modal').classList.add('hide');
       }
     };
@@ -1175,6 +1226,21 @@
   };
 
   quill.on('text-change', updateMetrics);
+
+  // Handle OAuth callback notices
+  const urlParams = new URLSearchParams(window.location.search);
+  if (urlParams.get('ig_connected')) {
+    const user = urlParams.get('ig_connected');
+    const notice = $('status-notice');
+    $('status-card').classList.remove('hide');
+    $('status-subtitle').textContent = 'Instagram Connected';
+    notice.textContent = `Logged in as @${user} via Instagram! Mode is now Live — select Instagram, attach a photo, and click Submit & Publish.`;
+    notice.classList.remove('hide');
+    window.history.replaceState({}, '', '/');
+  } else if (urlParams.get('auth_error')) {
+    showError(urlParams.get('auth_error'));
+    window.history.replaceState({}, '', '/');
+  }
 
   // Initial render
   renderEmojis();
