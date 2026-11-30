@@ -153,11 +153,9 @@
       const missingImg = key === 'instagram' && checked && !state.image;
       const acct = getAccountInfo(key);
       const pCfg = state.config?.platforms?.[key] || {};
-      const igLoginBtn = key === 'instagram'
-        ? (pCfg.oauthConnected
-          ? '<span class="badge success" style="font-size:0.68rem">Live Connected</span>'
-          : `<button type="button" class="plat-cfg-btn ig-login-trigger" data-oauth-ig="1">${pCfg.oauthReady ? 'Login Instagram' : 'Connect IG'}</button>`)
-        : (pCfg.configured ? '<span class="badge success" style="font-size:0.68rem">Live Ready</span>' : '');
+      const statusPill = pCfg.configured
+        ? '<span class="badge success" style="font-size:0.68rem">Live Ready</span>'
+        : '';
       return `
         <label class="platform-card ${checked ? 'selected' : ''}">
           <input type="checkbox" value="${key}" ${checked ? 'checked' : ''}>
@@ -165,7 +163,7 @@
           <div class="platform-body">
             <div class="platform-title">
               <span>${p.name}</span>
-              ${igLoginBtn}
+              ${statusPill}
             </div>
             <div class="platform-hint">${p.hint}</div>
             <div class="platform-meter ${over || missingImg ? 'over' : ''}">
