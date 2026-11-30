@@ -70,7 +70,7 @@
     category: 'promotional',
     editingDraftId: null,
     templates: [],
-    selectedPlatforms: ['instagram', 'facebook', 'gmb', 'linkedin'],
+    selectedPlatforms: ['instagram'],
     activePreviewTab: 'all',
     image: null,
     imageOriginalName: null,
@@ -155,8 +155,8 @@
       const pCfg = state.config?.platforms?.[key] || {};
       const igLoginBtn = key === 'instagram'
         ? (pCfg.oauthConnected
-            ? '<span class="badge success" style="font-size:0.68rem">Logged In</span>'
-            : `<button type="button" class="plat-cfg-btn ig-login-trigger" data-oauth-ig="1">${pCfg.oauthReady ? 'Login Instagram' : 'Connect IG'}</button>`)
+          ? '<span class="badge success" style="font-size:0.68rem">Logged In</span>'
+          : `<button type="button" class="plat-cfg-btn ig-login-trigger" data-oauth-ig="1">${pCfg.oauthReady ? 'Login Instagram' : 'Connect IG'}</button>`)
         : '';
       return `
         <label class="platform-card ${checked ? 'selected' : ''}">
@@ -993,13 +993,13 @@
       </p>
       <form id="config-form" class="cfg-form-grid">
         ${platformSections.map(sec => {
-          const pMeta = cfg.platforms?.[sec.key] || {};
-          const acct = getAccountInfo(sec.key);
-          const isFocused = focusPlatform === sec.key;
-          const savedProfile = fields[sec.urlEnv]?.isSet
-            ? fields[sec.urlEnv].preview
-            : (fields[sec.nameEnv]?.isSet ? fields[sec.nameEnv].preview : '');
-          return `
+      const pMeta = cfg.platforms?.[sec.key] || {};
+      const acct = getAccountInfo(sec.key);
+      const isFocused = focusPlatform === sec.key;
+      const savedProfile = fields[sec.urlEnv]?.isSet
+        ? fields[sec.urlEnv].preview
+        : (fields[sec.nameEnv]?.isSet ? fields[sec.nameEnv].preview : '');
+      return `
             <div id="cfg-section-${sec.key}" class="cfg-row ${isFocused ? 'focused' : ''}">
               <div class="cfg-head">
                 <div style="display:flex;align-items:center;gap:8px">
@@ -1024,7 +1024,7 @@
               ` : ''}
             </div>
           `;
-        }).join('')}
+    }).join('')}
 
         <details class="sandbox-helper">
           <summary>Advanced: Automated Official API Posting (optional developer tokens)</summary>

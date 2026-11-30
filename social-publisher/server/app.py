@@ -8,7 +8,8 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode
 from dotenv import load_dotenv
-from flask import Flask, jsonify, redirect, request, send_from_directory
+from flask import Flask, has_request_context, jsonify, redirect, request, send_from_directory
+from itsdangerous import BadSignature, URLSafeSerializer
 import requests
 from werkzeug.utils import secure_filename
 
@@ -51,8 +52,42 @@ def _serialize_post(conn, post_id: int):
     return data
 
 
+def _cfg_serializer(base_env: dict) -> URLSafeSerializer:
+    secret = base_env.get('FLASK_SECRET_KEY') or 'social-publisher-cfg-v1'
+    return URLSafeSerializer(secret, salt='sp-cfg')
+
+
+def _read_cfg_cookie(base_env: dict) -> dict:
+    if not has_request_context():
+        return {}
+    raw = request.cookies.get('sp_cfg')
+    if not raw:
+        return {}
+    try:
+        data = _cfg_serializer(base_env).loads(raw)
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if k in CONFIGURABLE_ENV_KEYS and isinstance(v, str)}
+    except BadSignature:
+        pass
+    return {}
+
+
+def _write_cfg_cookie(resp, db: Database, base_env: dict):
+    data = _read_cfg_cookie(base_env)
+    with db.connect() as conn:
+        for row in conn.execute('SELECT key, value FROM settings').fetchall():
+            if row['key'] in CONFIGURABLE_ENV_KEYS and row['value']:
+                data[row['key']] = row['value']
+    if data:
+        token = _cfg_serializer(base_env).dumps(data)
+        resp.set_cookie('sp_cfg', token, max_age=60 * 60 * 24 * 30, httponly=True, samesite='Lax')
+    else:
+        resp.delete_cookie('sp_cfg')
+
+
 def _effective_env(db: Database, base_env: dict) -> dict:
     merged = dict(base_env)
+    merged.update(_read_cfg_cookie(base_env))
     with db.connect() as conn:
         for row in conn.execute('SELECT key, value FROM settings').fetchall():
             if row['key'] in CONFIGURABLE_ENV_KEYS:
@@ -216,7 +251,9 @@ def create_app(options: dict | None = None) -> Flask:
                         conn.execute('DELETE FROM settings WHERE key = ?', (key,))
 
         env = _effective_env(db, base_env)
-        return jsonify(get_platform_config(env))
+        resp = jsonify(get_platform_config(env))
+        _write_cfg_cookie(resp, db, base_env)
+        return resp
 
     def _request_origin() -> str:
         proto = request.headers.get('X-Forwarded-Proto') or request.scheme
@@ -354,7 +391,10 @@ def create_app(options: dict | None = None) -> Flask:
                         _upsert_setting(conn, 'IG_ACCOUNT_URL', f'https://www.instagram.com/{username}/')
                     _upsert_setting(conn, 'PUBLISH_MODE', 'live')
 
-                return redirect(f'/?ig_connected={quote(username or ig_id)}')
+                resp = redirect(f'/?ig_connected={quote(username or ig_id)}')
+                resp.delete_cookie('ig_oauth_state')
+                _write_cfg_cookie(resp, db, base_env)
+                return resp
 
             short_resp = requests.post(
                 'https://api.instagram.com/oauth/access_token',
@@ -403,7 +443,10 @@ def create_app(options: dict | None = None) -> Flask:
                     _upsert_setting(conn, 'IG_ACCOUNT_URL', f'https://www.instagram.com/{username}/')
                 _upsert_setting(conn, 'PUBLISH_MODE', 'live')
 
-            return redirect(f'/?ig_connected={quote(username or ig_user_id)}')
+            resp = redirect(f'/?ig_connected={quote(username or ig_user_id)}')
+            resp.delete_cookie('ig_oauth_state')
+            _write_cfg_cookie(resp, db, base_env)
+            return resp
         except Exception as exc:
             return redirect(f'/?auth_error={quote(str(exc))}')
 

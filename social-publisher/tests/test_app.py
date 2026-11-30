@@ -314,6 +314,7 @@ class FlaskApiIntegrationTest(unittest.TestCase):
         self.assertTrue(cfg['platforms']['instagram']['configured'])
         self.assertEqual(cfg['platforms']['instagram']['accountName'], '@kim__nights')
         self.assertEqual(cfg['platforms']['instagram']['accountUrl'], 'https://www.instagram.com/kim__nights/')
+        self.assertTrue(any('sp_cfg=' in h for h in cb_res.headers.getlist('Set-Cookie')))
 
 
 if __name__ == '__main__':
