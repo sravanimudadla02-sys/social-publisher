@@ -545,6 +545,47 @@
       return showError('Please write a message or attach an image before publishing.');
     }
 
+    // If Instagram OAuth App is configured but user hasn't logged in yet,
+    // save draft, redirect to Instagram login, and auto-publish immediately on return.
+    const igCfg = state.config?.platforms?.instagram || {};
+    if (platforms.includes('instagram') && igCfg.oauthReady && !igCfg.configured) {
+      $('publish-btn').disabled = true;
+      $('publish-btn').textContent = 'Connecting Instagram…';
+      try {
+        const draftRes = await fetch('/api/drafts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: state.editingDraftId,
+            html: quill.root.innerHTML,
+            category: state.category,
+            image: state.image,
+            imageOriginalName: state.imageOriginalName,
+            ctaType: $('cta-type').value || null,
+            ctaUrl: $('cta-url').value.trim() || null
+          })
+        });
+        const draft = await draftRes.json();
+        if (!draftRes.ok) throw new Error(draft.error || 'Could not prepare post for Instagram login.');
+        sessionStorage.setItem('pendingPublish', JSON.stringify({
+          draftId: draft.id,
+          html: quill.root.innerHTML,
+          category: state.category,
+          image: state.image,
+          imageOriginalName: state.imageOriginalName,
+          ctaType: $('cta-type').value || null,
+          ctaUrl: $('cta-url').value.trim() || null,
+          platforms
+        }));
+        window.location.href = '/auth/instagram/start';
+        return;
+      } catch (err) {
+        $('publish-btn').disabled = false;
+        $('publish-btn').textContent = 'Submit & Publish';
+        return showError(err.message);
+      }
+    }
+
     $('publish-btn').disabled = true;
     $('publish-btn').textContent = 'Publishing…';
 
@@ -1227,18 +1268,36 @@
 
   quill.on('text-change', updateMetrics);
 
+  async function resumePendingPublish(pending) {
+    setCategory(pending.category || 'general');
+    quill.clipboard.dangerouslyPasteHTML(pending.html || '');
+    $('cta-type').value = pending.ctaType || '';
+    $('cta-url').value = pending.ctaUrl || '';
+    state.editingDraftId = pending.draftId || null;
+    if (pending.image) {
+      state.image = pending.image;
+      state.imageOriginalName = pending.imageOriginalName || pending.image;
+      state.imageUrl = `/uploads/${pending.image}`;
+      $('thumb-img').src = state.imageUrl;
+      $('thumb-name').textContent = state.imageOriginalName;
+      $('thumb-meta').textContent = 'Ready to publish';
+      $('dropzone-empty').classList.add('hide');
+      $('dropzone-preview').classList.remove('hide');
+    }
+    state.selectedPlatforms = Array.isArray(pending.platforms) ? pending.platforms : ['instagram'];
+    updateMetrics();
+    await publishPost();
+  }
+
   // Handle OAuth callback notices
   const urlParams = new URLSearchParams(window.location.search);
-  if (urlParams.get('ig_connected')) {
-    const user = urlParams.get('ig_connected');
-    const notice = $('status-notice');
-    $('status-card').classList.remove('hide');
-    $('status-subtitle').textContent = 'Instagram Connected';
-    notice.textContent = `Logged in as @${user} via Instagram! Mode is now Live — select Instagram, attach a photo, and click Submit & Publish.`;
-    notice.classList.remove('hide');
+  const igUserConnected = urlParams.get('ig_connected');
+  const authErrorParam = urlParams.get('auth_error');
+  if (igUserConnected) {
     window.history.replaceState({}, '', '/');
-  } else if (urlParams.get('auth_error')) {
-    showError(urlParams.get('auth_error'));
+  } else if (authErrorParam) {
+    sessionStorage.removeItem('pendingPublish');
+    showError(authErrorParam);
     window.history.replaceState({}, '', '/');
   }
 
@@ -1249,6 +1308,24 @@
   renderPreviews();
   loadHealth();
   loadTemplates();
-  loadConfig();
+  loadConfig().then(async () => {
+    if (igUserConnected) {
+      const rawPending = sessionStorage.getItem('pendingPublish');
+      if (rawPending) {
+        sessionStorage.removeItem('pendingPublish');
+        try {
+          await resumePendingPublish(JSON.parse(rawPending));
+          return;
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+      const notice = $('status-notice');
+      $('status-card').classList.remove('hide');
+      $('status-subtitle').textContent = 'Instagram Connected';
+      notice.textContent = `Logged in as @${igUserConnected} via Instagram! Mode is now Live — select Instagram, attach a photo, and click Submit & Publish.`;
+      notice.classList.remove('hide');
+    }
+  });
   loadHistory();
 })();
