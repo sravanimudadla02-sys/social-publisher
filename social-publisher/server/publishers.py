@@ -1,4 +1,5 @@
 import html as html_lib
+import io
 import os
 import random
 import re
@@ -257,6 +258,8 @@ def get_platform_config(env: dict) -> dict:
     return {
         'mode': mode,
         'publicBaseUrl': public_base_url,
+        'isVercel': bool(env.get('VERCEL') or os.environ.get('VERCEL')),
+        'blobUploadEnabled': bool(env.get('BLOB_READ_WRITE_TOKEN')),
         'platforms': platforms,
         'fields': fields,
     }
@@ -287,7 +290,7 @@ def _call_api(method: str, url: str, **kwargs):
 
 
 def _get_mime(filename: str) -> str:
-    ext = os.path.splitext(filename or '')[1].lower()
+    ext = os.path.splitext(urlparse(filename or '').path or (filename or ''))[1].lower()
     if ext == '.png':
         return 'image/png'
     if ext == '.webp':
@@ -295,70 +298,176 @@ def _get_mime(filename: str) -> str:
     return 'image/jpeg'
 
 
+def upload_bytes_to_vercel_blob(pathname: str, data: bytes, content_type: str, token: str) -> str:
+    """Uploads raw image bytes directly to Vercel Blob public storage and returns its HTTPS URL."""
+    safe_path = re.sub(r'[^a-zA-Z0-9._/-]', '_', pathname.lstrip('/')) or f'media/{int(time.time() * 1000)}.jpg'
+    resp = requests.put(
+        f'https://blob.vercel-storage.com/{safe_path}',
+        headers={
+            'Authorization': f'Bearer {token}',
+            'x-api-version': '7',
+            'x-add-random-suffix': '1',
+            'content-type': content_type or 'image/jpeg',
+        },
+        data=data,
+        timeout=30,
+    )
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = {'raw': resp.text}
+    if not resp.ok or not payload.get('url'):
+        raise RuntimeError(payload.get('error', {}).get('message') if isinstance(payload.get('error'), dict) else (payload.get('error') or payload.get('raw') or f'Vercel Blob upload failed (HTTP {resp.status_code})'))
+    return payload['url']
+
+
+def _load_image_bytes(post: dict) -> tuple[bytes, str]:
+    """Reads attached image bytes from local disk or fetches them from the public image URL."""
+    image_file = post.get('image_file')
+    upload_dir = post.get('upload_dir')
+    if image_file and upload_dir:
+        file_path = os.path.join(upload_dir, os.path.basename(image_file))
+        if os.path.isfile(file_path):
+            with open(file_path, 'rb') as f:
+                return f.read(), _get_mime(image_file)
+
+    image_url = post.get('image_url')
+    if image_url and is_valid_http_url(image_url):
+        resp = requests.get(image_url, timeout=30)
+        if not resp.ok:
+            raise RuntimeError(f'Could not download uploaded image from {image_url} (HTTP {resp.status_code}).')
+        ctype = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+        return resp.content, ctype or _get_mime(image_url)
+
+    raise RuntimeError('Uploaded image bytes could not be found. Please re-upload the image.')
+
+
+def _resolve_facebook_page_token(page_id: str, token: str) -> str | None:
+    """If the caller supplied a User Token instead of a Page Token, look up the Page Access Token."""
+    try:
+        info, _ = _call_api(
+            'GET',
+            f'https://graph.facebook.com/v21.0/{page_id}',
+            params={'fields': 'access_token', 'access_token': token},
+        )
+        if info.get('access_token') and info['access_token'] != token:
+            return info['access_token']
+    except Exception:
+        pass
+    try:
+        accts, _ = _call_api(
+            'GET',
+            'https://graph.facebook.com/v21.0/me/accounts',
+            params={'fields': 'id,access_token', 'access_token': token},
+        )
+        for row in accts.get('data') or []:
+            if str(row.get('id')) == str(page_id) and row.get('access_token') and row['access_token'] != token:
+                return row['access_token']
+    except Exception:
+        pass
+    return None
+
+
 def _publish_facebook(post: dict, env: dict) -> dict:
     _require_env(env, 'META_PAGE_ID', 'META_PAGE_TOKEN')
-    base = f"https://graph.facebook.com/v21.0/{env['META_PAGE_ID']}"
+    page_id = env['META_PAGE_ID']
+    base = f'https://graph.facebook.com/v21.0/{page_id}'
     text = post.get('text', '')
     image_file = post.get('image_file')
     image_url = post.get('image_url')
 
-    if image_file:
-        if image_url and is_public_url(image_url):
-            data, _ = _call_api('POST', f'{base}/photos', data={
-                'url': image_url,
-                'caption': text,
-                'access_token': env['META_PAGE_TOKEN'],
-            })
-        else:
-            file_path = os.path.join(post['upload_dir'], image_file)
-            with open(file_path, 'rb') as f:
+    def _dispatch(token: str) -> dict:
+        if image_url or image_file:
+            if image_url and is_public_url(image_url):
+                data, _ = _call_api('POST', f'{base}/photos', data={
+                    'url': image_url,
+                    'caption': text,
+                    'access_token': token,
+                })
+            else:
+                img_bytes, mime = _load_image_bytes(post)
+                fname = image_file or os.path.basename(urlparse(image_url or '').path) or 'image.jpg'
                 data, _ = _call_api(
                     'POST',
                     f'{base}/photos',
-                    data={'caption': text, 'access_token': env['META_PAGE_TOKEN']},
-                    files={'source': (image_file, f, _get_mime(image_file))},
+                    data={'caption': text, 'access_token': token},
+                    files={'source': (fname, img_bytes, mime)},
                 )
+            post_id = data.get('post_id') or data.get('id')
+            return {'id': post_id, 'url': f'https://www.facebook.com/{post_id}'}
+
+        data, _ = _call_api('POST', f'{base}/feed', data={
+            'message': text,
+            'access_token': token,
+        })
         post_id = data.get('post_id') or data.get('id')
         return {'id': post_id, 'url': f'https://www.facebook.com/{post_id}'}
 
-    data, _ = _call_api('POST', f'{base}/feed', data={
-        'message': text,
-        'access_token': env['META_PAGE_TOKEN'],
-    })
-    post_id = data.get('post_id') or data.get('id')
-    return {'id': post_id, 'url': f'https://www.facebook.com/{post_id}'}
+    try:
+        return _dispatch(env['META_PAGE_TOKEN'])
+    except RuntimeError as exc:
+        msg = str(exc)
+        if '(#283)' in msg or '(#200)' in msg or 'Permissions error' in msg:
+            page_token = _resolve_facebook_page_token(page_id, env['META_PAGE_TOKEN'])
+            if page_token:
+                return _dispatch(page_token)
+            raise RuntimeError(
+                f'{msg} — In Graph API Explorer, add pages_manage_metadata + pages_manage_posts + pages_read_engagement + pages_show_list, '
+                'generate token, then switch "User or Page" to your Socia Page and paste its Page Access Token into META_PAGE_TOKEN.'
+            ) from exc
+        raise
 
 
-def _ensure_jpeg_for_instagram(post: dict, base_url: str) -> str:
+def _convert_to_jpeg_bytes(raw_bytes: bytes) -> bytes:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        if img.mode in ('RGBA', 'LA', 'P'):
+            bg = Image.new('RGB', img.size, (255, 255, 255))
+            rgba = img.convert('RGBA')
+            bg.paste(rgba, mask=rgba.split()[3])
+            rgb = bg
+        else:
+            rgb = img.convert('RGB')
+        out = io.BytesIO()
+        rgb.save(out, format='JPEG', quality=92)
+        return out.getvalue()
+
+
+def _ensure_jpeg_for_instagram(post: dict, base_url: str, env: dict | None = None) -> str:
     """Instagram Graph API requires JPEG for feed photo URLs; converts PNG/WebP if needed."""
-    image_file = post.get('image_file')
+    image_file = post.get('image_file') or ''
     image_url = post.get('image_url') or ''
-    if not image_file or os.path.splitext(image_file)[1].lower() in ('.jpg', '.jpeg'):
+    ext = os.path.splitext(urlparse(image_url).path or image_file)[1].lower()
+    if ext in ('.jpg', '.jpeg'):
         return image_url
 
     upload_dir = post.get('upload_dir')
-    if not upload_dir:
-        return image_url
+    if image_file and upload_dir and base_url:
+        src_path = os.path.join(upload_dir, os.path.basename(image_file))
+        if os.path.isfile(src_path):
+            jpg_name = f"{os.path.splitext(os.path.basename(image_file))[0]}-ig.jpg"
+            jpg_path = os.path.join(upload_dir, jpg_name)
+            try:
+                with open(src_path, 'rb') as f:
+                    jpg_bytes = _convert_to_jpeg_bytes(f.read())
+                with open(jpg_path, 'wb') as out:
+                    out.write(jpg_bytes)
+                return f"{base_url.rstrip('/')}/uploads/{jpg_name}"
+            except Exception:
+                return image_url
 
-    src_path = os.path.join(upload_dir, image_file)
-    jpg_name = f"{os.path.splitext(image_file)[0]}-ig.jpg"
-    jpg_path = os.path.join(upload_dir, jpg_name)
+    blob_token = (env or {}).get('BLOB_READ_WRITE_TOKEN')
+    if image_url and is_public_url(image_url) and blob_token:
+        try:
+            raw_bytes, _ = _load_image_bytes(post)
+            jpg_bytes = _convert_to_jpeg_bytes(raw_bytes)
+            stem = os.path.splitext(os.path.basename(urlparse(image_url).path) or 'image')[0]
+            return upload_bytes_to_vercel_blob(f'media/{stem}-ig.jpg', jpg_bytes, 'image/jpeg', blob_token)
+        except Exception:
+            return image_url
 
-    try:
-        from PIL import Image
-
-        with Image.open(src_path) as img:
-            if img.mode in ('RGBA', 'LA', 'P'):
-                bg = Image.new('RGB', img.size, (255, 255, 255))
-                rgba = img.convert('RGBA')
-                bg.paste(rgba, mask=rgba.split()[3])
-                rgb = bg
-            else:
-                rgb = img.convert('RGB')
-            rgb.save(jpg_path, format='JPEG', quality=92)
-        return f"{base_url.rstrip('/')}/uploads/{jpg_name}"
-    except Exception:
-        return image_url
+    return image_url
 
 
 def _publish_instagram(post: dict, env: dict) -> dict:
@@ -376,12 +485,11 @@ def _publish_instagram(post: dict, env: dict) -> dict:
     image_url = post.get('image_url')
     if not image_url or not is_public_url(image_url):
         raise RuntimeError(
-            'Instagram API requires a publicly reachable PUBLIC_BASE_URL (e.g. your Vercel URL or cloudflared/ngrok tunnel) to fetch the image.'
+            'Instagram API requires a publicly reachable HTTPS image URL (upload via Vercel Blob or configure PUBLIC_BASE_URL).'
         )
 
     base_public = image_url.rsplit('/uploads/', 1)[0] if '/uploads/' in image_url else ''
-    if base_public:
-        image_url = _ensure_jpeg_for_instagram(post, base_public)
+    image_url = _ensure_jpeg_for_instagram(post, base_public, env)
 
     base = f'{graph_host}/{ig_user_id}'
     container, _ = _call_api('POST', f'{base}/media', data={
@@ -436,7 +544,8 @@ def _publish_linkedin(post: dict, env: dict) -> dict:
 
     media_urn = None
     image_file = post.get('image_file')
-    if image_file:
+    image_url = post.get('image_url')
+    if image_url or image_file:
         init_data, _ = _call_api(
             'POST',
             'https://api.linkedin.com/rest/images?action=initializeUpload',
@@ -445,14 +554,13 @@ def _publish_linkedin(post: dict, env: dict) -> dict:
         )
         upload_url = init_data['value']['uploadUrl']
         media_urn = init_data['value']['image']
-        file_path = os.path.join(post['upload_dir'], image_file)
-        with open(file_path, 'rb') as f:
-            _call_api(
-                'PUT',
-                upload_url,
-                headers={'Authorization': headers['Authorization'], 'Content-Type': _get_mime(image_file)},
-                data=f.read(),
-            )
+        img_bytes, img_mime = _load_image_bytes(post)
+        _call_api(
+            'PUT',
+            upload_url,
+            headers={'Authorization': headers['Authorization'], 'Content-Type': img_mime},
+            data=img_bytes,
+        )
 
     payload = {
         'author': env['LINKEDIN_AUTHOR_URN'],

@@ -75,7 +75,8 @@
     image: null,
     imageOriginalName: null,
     imageUrl: null,
-    config: { mode: 'sandbox', publicBaseUrl: '', platforms: {}, fields: {} },
+    isUploading: false,
+    config: { mode: 'sandbox', publicBaseUrl: '', isVercel: false, blobUploadEnabled: false, platforms: {}, fields: {} },
     simulateFailures: new Set(),
     activeEmojiTab: Object.keys(EMOJI_CATEGORIES)[0],
     lastPublishPost: null,
@@ -204,14 +205,6 @@
       btn.onclick = e => {
         e.preventDefault();
         e.stopPropagation();
-        if (btn.dataset.oauthIg) {
-          if (state.config?.platforms?.instagram?.oauthReady) {
-            window.location.href = '/auth/instagram/start';
-          } else {
-            openConfigModal('instagram');
-          }
-          return;
-        }
         openConfigModal(btn.dataset.cfgPlatform);
       };
     });
@@ -400,28 +393,174 @@
     stageEl.innerHTML = listToShow.map(k => buildMockCard(k, text)).join('');
   }
 
-  // Image Upload
+  // Image Upload (Vercel Blob client-side upload on Vercel + XHR progress fallback locally)
+  const ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+  const ALLOWED_IMAGE_EXT_RE = /\.(jpe?g|png|webp)$/i;
+  const MAX_VERCEL_BLOB_BYTES = 20 * 1024 * 1024;
+  const MAX_SERVER_PROXY_BYTES = 4.5 * 1024 * 1024;
+  let blobClientLoader = null;
+
+  function resolveMediaUrl(imageRef) {
+    if (!imageRef) return null;
+    if (/^https?:\/\//i.test(imageRef) || imageRef.startsWith('/uploads/')) return imageRef;
+    return `/uploads/${imageRef}`;
+  }
+
+  function loadVercelBlobClient() {
+    if (!blobClientLoader) {
+      blobClientLoader = import('https://esm.sh/@vercel/blob@2/client').catch(err => {
+        blobClientLoader = null;
+        throw err;
+      });
+    }
+    return blobClientLoader;
+  }
+
+  function setUploadError(msg) {
+    const el = $('upload-error-inline');
+    const dz = $('dropzone');
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove('hide');
+      dz.classList.add('has-error');
+    } else {
+      el.textContent = '';
+      el.classList.add('hide');
+      dz.classList.remove('has-error');
+    }
+  }
+
+  function setUploadProgress(active, pct = 0, label = 'Uploading image…') {
+    const wrap = $('upload-progress-wrap');
+    const dz = $('dropzone');
+    if (active) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      $('upload-progress-label').textContent = label;
+      $('upload-progress-pct').textContent = `${clamped}%`;
+      $('upload-progress-fill').style.width = `${clamped}%`;
+      wrap.classList.remove('hide');
+      dz.classList.add('is-uploading');
+    } else {
+      wrap.classList.add('hide');
+      dz.classList.remove('is-uploading');
+    }
+  }
+
+  function uploadViaFormDataWithProgress(file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const fd = new FormData();
+      fd.append('image', file);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload');
+      xhr.upload.onprogress = evt => {
+        if (evt.lengthComputable && onProgress) {
+          onProgress((evt.loaded / evt.total) * 100);
+        }
+      };
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          reject(new Error(data.error || `Upload failed (HTTP ${xhr.status}).`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading image.'));
+      xhr.send(fd);
+    });
+  }
+
   async function uploadImageFile(file) {
     if (!file) return;
     showError('');
-    const fd = new FormData();
-    fd.append('image', file);
+    setUploadError('');
+
+    const mime = String(file.type || '').toLowerCase();
+    if (!ALLOWED_IMAGE_EXT_RE.test(file.name) || (mime && !ALLOWED_IMAGE_MIME.has(mime))) {
+      const msg = 'Only JPG, PNG, or WebP images are supported.';
+      setUploadError(msg);
+      return showError(msg);
+    }
+
+    const useBlobClient = Boolean(state.config?.isVercel || state.config?.blobUploadEnabled);
+    const maxBytes = useBlobClient ? MAX_VERCEL_BLOB_BYTES : 8 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      const msg = `Image is ${formatBytes(file.size)}; maximum allowed is ${formatBytes(maxBytes)}.`;
+      setUploadError(msg);
+      return showError(msg);
+    }
+
+    state.isUploading = true;
+    $('publish-btn').disabled = true;
+    $('save-draft-btn').disabled = true;
+    setUploadProgress(true, 5, useBlobClient ? 'Authorizing public storage upload…' : 'Uploading image…');
+
     try {
-      const res = await fetch('/api/upload', { method: 'POST', body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Upload failed.');
-      state.image = data.file;
-      state.imageOriginalName = data.originalName || file.name;
-      state.imageUrl = data.url;
-      $('thumb-img').src = data.url;
+      let resultData = null;
+
+      if (useBlobClient) {
+        try {
+          const { upload } = await loadVercelBlobClient();
+          const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'image.jpg';
+          const blob = await upload(`media/${Date.now()}-${safeName}`, file, {
+            access: 'public',
+            handleUploadUrl: '/api/upload',
+            onUploadProgress: evt => {
+              const pct = typeof evt?.percentage === 'number' ? evt.percentage : 50;
+              setUploadProgress(true, pct, 'Uploading to Vercel Blob…');
+            }
+          });
+          if (!blob?.url || !/^https?:\/\//i.test(blob.url)) {
+            throw new Error('Vercel Blob did not return a public HTTPS URL.');
+          }
+          resultData = {
+            file: blob.url,
+            url: blob.url,
+            originalName: file.name,
+            size: file.size
+          };
+        } catch (blobErr) {
+          // If the CDN client SDK couldn't load and file fits serverless limit, try direct /api/upload fallback
+          if (file.size <= MAX_SERVER_PROXY_BYTES && String(blobErr?.message || '').toLowerCase().includes('fetch')) {
+            setUploadProgress(true, 20, 'Uploading via server to Vercel Blob…');
+            resultData = await uploadViaFormDataWithProgress(file, pct => {
+              setUploadProgress(true, pct, 'Uploading to Vercel Blob…');
+            });
+          } else {
+            throw blobErr;
+          }
+        }
+      } else {
+        resultData = await uploadViaFormDataWithProgress(file, pct => {
+          setUploadProgress(true, pct, 'Uploading image…');
+        });
+      }
+
+      const resolvedUrl = resolveMediaUrl(resultData.url || resultData.file);
+      state.image = resultData.file || resolvedUrl;
+      state.imageOriginalName = resultData.originalName || file.name;
+      state.imageUrl = resolvedUrl;
+      $('thumb-img').src = resolvedUrl;
       $('thumb-name').textContent = state.imageOriginalName;
-      $('thumb-meta').textContent = `${formatBytes(data.size)} · Ready to publish`;
+      $('thumb-meta').textContent = `${formatBytes(resultData.size || file.size)} · ${/^https:\/\//i.test(resolvedUrl) ? 'Public HTTPS URL ready' : 'Ready to publish'}`;
       $('dropzone-empty').classList.add('hide');
       $('dropzone-preview').classList.remove('hide');
       renderPlatforms();
       renderPreviews();
     } catch (err) {
-      showError(err.message);
+      const msg = err?.message || 'Image upload failed.';
+      setUploadError(msg);
+      showError(msg);
+    } finally {
+      state.isUploading = false;
+      $('publish-btn').disabled = false;
+      $('save-draft-btn').disabled = false;
+      setUploadProgress(false);
     }
   }
 
@@ -430,6 +569,8 @@
     state.imageOriginalName = null;
     state.imageUrl = null;
     $('file-input').value = '';
+    setUploadError('');
+    setUploadProgress(false);
     $('dropzone-preview').classList.add('hide');
     $('dropzone-empty').classList.remove('hide');
     renderPlatforms();
@@ -534,6 +675,9 @@
   // Publish Action
   async function publishPost() {
     showError('');
+    if (state.isUploading) {
+      return showError('Please wait for the image upload to finish before publishing.');
+    }
     const text = getPlainText();
     const platforms = [...state.selectedPlatforms];
     if (!platforms.length) {
@@ -541,47 +685,6 @@
     }
     if (!text && !state.image) {
       return showError('Please write a message or attach an image before publishing.');
-    }
-
-    // If Instagram OAuth App is configured but user hasn't logged in yet,
-    // save draft, redirect to Instagram login, and auto-publish immediately on return.
-    const igCfg = state.config?.platforms?.instagram || {};
-    if (platforms.includes('instagram') && igCfg.oauthReady && !igCfg.configured) {
-      $('publish-btn').disabled = true;
-      $('publish-btn').textContent = 'Connecting Instagram…';
-      try {
-        const draftRes = await fetch('/api/drafts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: state.editingDraftId,
-            html: quill.root.innerHTML,
-            category: state.category,
-            image: state.image,
-            imageOriginalName: state.imageOriginalName,
-            ctaType: $('cta-type').value || null,
-            ctaUrl: $('cta-url').value.trim() || null
-          })
-        });
-        const draft = await draftRes.json();
-        if (!draftRes.ok) throw new Error(draft.error || 'Could not prepare post for Instagram login.');
-        sessionStorage.setItem('pendingPublish', JSON.stringify({
-          draftId: draft.id,
-          html: quill.root.innerHTML,
-          category: state.category,
-          image: state.image,
-          imageOriginalName: state.imageOriginalName,
-          ctaType: $('cta-type').value || null,
-          ctaUrl: $('cta-url').value.trim() || null,
-          platforms
-        }));
-        window.location.href = '/auth/instagram/start';
-        return;
-      } catch (err) {
-        $('publish-btn').disabled = false;
-        $('publish-btn').textContent = 'Submit & Publish';
-        return showError(err.message);
-      }
     }
 
     $('publish-btn').disabled = true;
@@ -611,7 +714,8 @@
         draftId: state.editingDraftId,
         html: quill.root.innerHTML,
         category: state.category,
-        image: state.image,
+        image: state.imageUrl || state.image,
+        imageUrl: state.imageUrl,
         imageOriginalName: state.imageOriginalName,
         ctaType: $('cta-type').value || null,
         ctaUrl: $('cta-url').value.trim() || null,
@@ -701,7 +805,7 @@
               ${post.hashtags?.length ? `<span>· ${post.hashtags.length} #tags</span>` : ''}
             </div>
             <div class="history-content">
-              ${post.image ? `<img class="history-thumb" src="/uploads/${esc(post.image)}" alt="Post image">` : ''}
+              ${post.image ? `<img class="history-thumb" src="${esc(resolveMediaUrl(post.imageUrl || post.image))}" alt="Post image">` : ''}
               <p class="history-text">${esc(post.text.slice(0, 260))}${post.text.length > 260 ? '…' : ''}</p>
             </div>
             <div class="history-actions">
@@ -742,7 +846,7 @@
         if (post.image) {
           state.image = post.image;
           state.imageOriginalName = post.image_original_name || post.image;
-          state.imageUrl = `/uploads/${post.image}`;
+          state.imageUrl = resolveMediaUrl(post.imageUrl || post.image);
           $('thumb-img').src = state.imageUrl;
           $('thumb-name').textContent = state.imageOriginalName;
           $('thumb-meta').textContent = 'Loaded from database';
@@ -835,6 +939,9 @@
 
   async function saveDraft() {
     showError('');
+    if (state.isUploading) {
+      return showError('Please wait for the image upload to finish before saving a draft.');
+    }
     if (!getPlainText() && !state.image) {
       return showError('Write post content or attach an image before saving a draft.');
     }
@@ -845,7 +952,8 @@
         id: state.editingDraftId,
         html: quill.root.innerHTML,
         category: state.category,
-        image: state.image,
+        image: state.imageUrl || state.image,
+        imageUrl: state.imageUrl,
         imageOriginalName: state.imageOriginalName,
         ctaType: $('cta-type').value || null,
         ctaUrl: $('cta-url').value.trim() || null
@@ -897,7 +1005,8 @@
       try {
         const u = new URL(val);
         const seg = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
-        const name = key === 'instagram' ? `@${seg.replace(/^@/, '')}` : seg;
+        const fbId = key === 'facebook' && seg === 'profile.php' ? u.searchParams.get('id') : null;
+        const name = fbId ? `Page ${fbId}` : (key === 'instagram' ? `@${seg.replace(/^@/, '')}` : seg);
         return { name, url: val };
       } catch {
         return { name: val, url: PLATFORMS[key].defaultUrl };
@@ -972,15 +1081,16 @@
       }
     ];
 
-    const renderInput = ([k, label]) => {
+    const renderInput = (secKey, [k, label]) => {
       const info = fields[k] || {};
+      const inputId = `cfg-${secKey}-${k}`;
       const placeholder = info.isSet
         ? `Saved (${info.preview}) — leave blank to keep`
         : `Enter ${k}`;
       return `
         <div class="cfg-field">
-          <label for="cfg-${k}">${esc(label)} <code>${k}</code></label>
-          <input id="cfg-${k}" data-envkey="${k}" type="${info.isSecret ? 'password' : 'text'}" value="${!info.isSecret ? esc(info.preview || '') : ''}" placeholder="${esc(placeholder)}">
+          <label for="${inputId}">${esc(label)} <code>${k}</code></label>
+          <input id="${inputId}" data-envkey="${k}" type="${info.isSecret ? 'password' : 'text'}" value="${!info.isSecret ? esc(info.preview || '') : ''}" placeholder="${esc(placeholder)}">
         </div>
       `;
     };
@@ -990,6 +1100,15 @@
         Enter your <strong>profile handle or link</strong> for each platform so clicking <strong>Open ↗</strong> or <strong>Submit &amp; Publish</strong> opens your exact account directly.
       </p>
       <form id="config-form" class="cfg-form-grid">
+        <div class="cfg-row focused">
+          <div class="cfg-field">
+            <label for="cfg-mode">Publishing Mode</label>
+            <select id="cfg-mode">
+              <option value="sandbox" ${cfg.mode === 'sandbox' ? 'selected' : ''}>Profile Link + Copy Caption (Sandbox — simulated)</option>
+              <option value="live" ${cfg.mode === 'live' ? 'selected' : ''}>Live (Official Platform APIs — posts directly)</option>
+            </select>
+          </div>
+        </div>
         ${platformSections.map(sec => {
       const pMeta = cfg.platforms?.[sec.key] || {};
       const acct = getAccountInfo(sec.key);
@@ -1027,16 +1146,9 @@
         <details class="sandbox-helper">
           <summary>Advanced: Automated Official API Posting (optional developer tokens)</summary>
           <p class="sandbox-note">
-            To auto-publish in the background without opening tabs, switch to <strong>Live</strong> mode and provide official API credentials for that platform.
+            Provide official API credentials below for each platform you want to auto-publish in <strong>Live</strong> mode.
           </p>
           <div class="cfg-form-grid">
-            <div class="cfg-field">
-              <label for="cfg-mode">Publishing Mode</label>
-              <select id="cfg-mode">
-                <option value="sandbox" ${cfg.mode === 'sandbox' ? 'selected' : ''}>Profile Link + Copy Caption (Sandbox)</option>
-                <option value="live" ${cfg.mode === 'live' ? 'selected' : ''}>Live (Official Platform APIs)</option>
-              </select>
-            </div>
             <div class="cfg-field">
               <label for="cfg-base-url">Public Base URL (needed by Instagram &amp; GMB APIs)</label>
               <input id="cfg-base-url" type="url" value="${esc(cfg.publicBaseUrl || '')}" placeholder="https://your-domain.com">
@@ -1045,7 +1157,7 @@
               <div class="cfg-row">
                 <div class="cfg-head"><strong>${esc(PLATFORMS[sec.key].name)} API</strong></div>
                 <div class="cfg-form-grid">
-                  ${sec.apiFields.map(renderInput).join('')}
+                  ${sec.apiFields.map(field => renderInput(sec.key, field)).join('')}
                 </div>
               </div>
             `).join('')}
@@ -1101,7 +1213,7 @@
         } else {
           const adv = document.querySelector('#config-form details.sandbox-helper');
           if (adv) adv.open = true;
-          const appInput = $('cfg-IG_APP_ID');
+          const appInput = $('cfg-instagram-IG_APP_ID');
           if (appInput) appInput.focus();
         }
       };
@@ -1273,10 +1385,10 @@
     $('cta-type').value = pending.ctaType || '';
     $('cta-url').value = pending.ctaUrl || '';
     state.editingDraftId = pending.draftId || null;
-    if (pending.image) {
-      state.image = pending.image;
+    if (pending.image || pending.imageUrl) {
+      state.image = pending.imageUrl || pending.image;
       state.imageOriginalName = pending.imageOriginalName || pending.image;
-      state.imageUrl = `/uploads/${pending.image}`;
+      state.imageUrl = resolveMediaUrl(pending.imageUrl || pending.image);
       $('thumb-img').src = state.imageUrl;
       $('thumb-name').textContent = state.imageOriginalName;
       $('thumb-meta').textContent = 'Ready to publish';

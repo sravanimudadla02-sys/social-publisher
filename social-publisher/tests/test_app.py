@@ -10,7 +10,17 @@ from PIL import Image
 
 from server.app import create_app
 from server.db import get_default_db_path
-from server.publishers import _ensure_jpeg_for_instagram, _publish_instagram, extract_metadata, get_platform_config, to_text, validate_post
+from server.publishers import (
+    _ensure_jpeg_for_instagram,
+    _publish_facebook,
+    _publish_gmb,
+    _publish_instagram,
+    _publish_linkedin,
+    extract_metadata,
+    get_platform_config,
+    to_text,
+    validate_post,
+)
 
 
 class PublishersUnitTest(unittest.TestCase):
@@ -315,6 +325,107 @@ class FlaskApiIntegrationTest(unittest.TestCase):
         self.assertEqual(cfg['platforms']['instagram']['accountName'], '@kim__nights')
         self.assertEqual(cfg['platforms']['instagram']['accountUrl'], 'https://www.instagram.com/kim__nights/')
         self.assertTrue(any('sp_cfg=' in h for h in cb_res.headers.getlist('Set-Cookie')))
+
+    def test_public_blob_url_rejected_when_temporary_and_accepted_when_https(self):
+        bad_blob = self.client.post('/api/publish', json={
+            'html': '<p>Hello</p>',
+            'imageUrl': 'blob:https://social-publisher-amber.vercel.app/1234',
+            'platforms': ['facebook'],
+        })
+        self.assertEqual(bad_blob.status_code, 400)
+
+        good_url = 'https://abc123.public.blob.vercel-storage.com/media/banner.jpg'
+        ok_res = self.client.post('/api/publish', json={
+            'html': '<p>Banner launch! #Launch</p>',
+            'imageUrl': good_url,
+            'imageOriginalName': 'banner.jpg',
+            'platforms': ['facebook', 'instagram', 'gmb', 'linkedin'],
+        })
+        self.assertEqual(ok_res.status_code, 200)
+        post = ok_res.get_json()
+        self.assertEqual(post['image'], good_url)
+        self.assertEqual(post['imageUrl'], good_url)
+
+    def test_all_four_live_adapters_with_public_blob_url(self):
+        blob_url = 'https://abc123.public.blob.vercel-storage.com/media/promo.jpg'
+        env = {
+            'META_PAGE_ID': 'page_123',
+            'META_PAGE_TOKEN': 'meta_tok',
+            'META_IG_USER_ID': 'ig_123',
+            'LINKEDIN_TOKEN': 'li_tok',
+            'LINKEDIN_AUTHOR_URN': 'urn:li:person:abc',
+            'GOOGLE_CLIENT_ID': 'g_cid',
+            'GOOGLE_CLIENT_SECRET': 'g_csec',
+            'GOOGLE_REFRESH_TOKEN': 'g_ref',
+            'GMB_ACCOUNT_ID': 'acc_1',
+            'GMB_LOCATION_ID': 'loc_1',
+        }
+
+        fb_calls = []
+
+        def fake_fb(method, url, **kwargs):
+            fb_calls.append((method, url, kwargs))
+            return {'post_id': 'page_123_456'}, {}
+
+        with patch('server.publishers._call_api', side_effect=fake_fb):
+            fb_res = _publish_facebook({'text': 'FB Photo', 'image_url': blob_url}, env)
+            self.assertEqual(fb_res['id'], 'page_123_456')
+            self.assertTrue(fb_calls[0][1].endswith('/page_123/photos'))
+            self.assertEqual(fb_calls[0][2]['data']['url'], blob_url)
+
+        li_calls = []
+
+        def fake_li(method, url, **kwargs):
+            li_calls.append((method, url, kwargs))
+            if 'initializeUpload' in url:
+                return {'value': {'uploadUrl': 'https://li.upload/bin', 'image': 'urn:li:image:77'}}, {}
+            if method == 'PUT':
+                return {}, {}
+            return {}, {'x-restli-id': 'urn:li:share:88'}
+
+        img_resp = MagicMock(ok=True, content=b'jpeg-bytes', headers={'Content-Type': 'image/jpeg'})
+        with patch('server.publishers.requests.get', return_value=img_resp), \
+             patch('server.publishers._call_api', side_effect=fake_li):
+            li_res = _publish_linkedin({'text': 'LI Photo', 'image_url': blob_url}, env)
+            self.assertEqual(li_res['id'], 'urn:li:share:88')
+            self.assertEqual(li_calls[1][0], 'PUT')
+            self.assertEqual(li_calls[1][2]['data'], b'jpeg-bytes')
+            self.assertEqual(li_calls[2][2]['json']['content']['media']['id'], 'urn:li:image:77')
+
+        gmb_calls = []
+
+        def fake_gmb(method, url, **kwargs):
+            gmb_calls.append((method, url, kwargs))
+            if 'oauth2.googleapis.com' in url:
+                return {'access_token': 'g_access'}, {}
+            return {'name': 'accounts/acc_1/locations/loc_1/localPosts/9', 'searchUrl': 'https://g.co/post/9'}, {}
+
+        with patch('server.publishers._call_api', side_effect=fake_gmb):
+            gmb_res = _publish_gmb(
+                {'text': 'GMB Photo', 'image_url': blob_url, 'cta_type': 'SHOP', 'cta_url': 'https://example.com'},
+                env,
+            )
+            self.assertEqual(gmb_res['url'], 'https://g.co/post/9')
+            post_body = gmb_calls[1][2]['json']
+            self.assertEqual(post_body['media'], [{'mediaFormat': 'PHOTO', 'sourceUrl': blob_url}])
+            self.assertEqual(post_body['callToAction'], {'actionType': 'SHOP', 'url': 'https://example.com'})
+
+    def test_facebook_user_token_falls_back_to_page_token_on_283(self):
+        env = {'META_PAGE_ID': '61597137358766', 'META_PAGE_TOKEN': 'user_tok'}
+        seen_tokens = []
+
+        def fake_call(method, url, **kwargs):
+            if method == 'GET' and '61597137358766' in url:
+                return {'access_token': 'real_page_tok'}, {}
+            seen_tokens.append(kwargs['data']['access_token'])
+            if kwargs['data']['access_token'] == 'user_tok':
+                raise RuntimeError('(#283) Requires pages_manage_metadata permission to manage the object')
+            return {'post_id': '61597137358766_999'}, {}
+
+        with patch('server.publishers._call_api', side_effect=fake_call):
+            res = _publish_facebook({'text': 'Hello Socia'}, env)
+            self.assertEqual(res['id'], '61597137358766_999')
+            self.assertEqual(seen_tokens, ['user_tok', 'real_page_tok'])
 
 
 if __name__ == '__main__':

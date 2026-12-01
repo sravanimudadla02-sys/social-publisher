@@ -688,6 +688,54 @@ select {
   background: var(--accent-soft);
 }
 
+.dropzone.is-uploading {
+  border-color: var(--accent);
+  background: #f5f3ff;
+  cursor: progress;
+}
+
+.dropzone.has-error {
+  border-color: var(--bad);
+  background: #fff5f5;
+}
+
+.upload-progress-wrap {
+  margin-top: 8px;
+}
+
+.upload-progress-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 6px;
+}
+
+.upload-progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(79, 70, 229, 0.14);
+  overflow: hidden;
+}
+
+.upload-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
+  border-radius: 999px;
+  transition: width 0.15s ease;
+}
+
+.upload-error-inline {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bad-bg);
+  color: var(--bad);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
 .dropzone-empty {
   display: flex;
   flex-direction: column;

@@ -6,7 +6,7 @@ import secrets
 import string
 import tempfile
 import time
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 from dotenv import load_dotenv
 from flask import Flask, has_request_context, jsonify, redirect, request, send_from_directory
 from itsdangerous import BadSignature, URLSafeSerializer
@@ -20,8 +20,10 @@ from .publishers import (
     PLATFORMS,
     extract_metadata,
     get_platform_config,
+    is_valid_http_url,
     publish as default_publish,
     to_text,
+    upload_bytes_to_vercel_blob,
     validate_post,
 )
 
@@ -37,6 +39,19 @@ def _safe_json_loads(raw, fallback):
         return fallback
 
 
+def _resolve_image_ref(raw_image) -> str | None:
+    if not raw_image:
+        return None
+    cleaned = str(raw_image).strip()
+    if not cleaned:
+        return None
+    if is_valid_http_url(cleaned):
+        return cleaned
+    if cleaned.startswith(('blob:', 'data:')):
+        return cleaned
+    return os.path.basename(cleaned)
+
+
 def _serialize_post(conn, post_id: int):
     row = conn.execute('SELECT * FROM posts WHERE id = ?', (post_id,)).fetchone()
     if row is None:
@@ -48,6 +63,8 @@ def _serialize_post(conn, post_id: int):
     data = dict(row)
     data['hashtags'] = _safe_json_loads(data.get('hashtags'), [])
     data['links'] = _safe_json_loads(data.get('links'), [])
+    img = data.get('image')
+    data['imageUrl'] = img if is_valid_http_url(img or '') else (f'/uploads/{img}' if img else None)
     data['results'] = results
     return data
 
@@ -141,7 +158,16 @@ def create_app(options: dict | None = None) -> Flask:
             return
 
         try:
-            image_file = post.get('image')
+            raw_image = post.get('image')
+            if raw_image and is_valid_http_url(raw_image):
+                image_url = raw_image
+                image_file = os.path.basename(urlparse(raw_image).path) or 'image.jpg'
+            elif raw_image:
+                image_file = raw_image
+                image_url = f"{get_public_base(env)}/uploads/{image_file}"
+            else:
+                image_file = None
+                image_url = None
             res = publish_fn(
                 result['platform'],
                 {
@@ -151,7 +177,7 @@ def create_app(options: dict | None = None) -> Flask:
                     'cta_type': post.get('cta_type'),
                     'cta_url': post.get('cta_url'),
                     'image_file': image_file,
-                    'image_url': f"{get_public_base(env)}/uploads/{image_file}" if image_file else None,
+                    'image_url': image_url,
                     'upload_dir': upload_dir,
                     'simulate_failures': simulate_failures or [],
                 },
@@ -498,10 +524,36 @@ def create_app(options: dict | None = None) -> Flask:
         orig_name = secure_filename(file.filename) or 'image.jpg'
         ext = os.path.splitext(orig_name)[1].lower()
         if ext not in ALLOWED_EXTS or (file.mimetype and file.mimetype.lower() not in ALLOWED_MIMES):
-            return jsonify({'error': 'Only JPG, PNG, or WebP images up to 8 MB are allowed.'}), 400
+            return jsonify({'error': 'Only JPG, PNG, or WebP images are allowed.'}), 400
 
         rand = ''.join(random.choices(string.ascii_lowercase + string.digits, k=6))
         saved_name = f'{int(time.time() * 1000)}-{rand}{ext}'
+
+        blob_token = base_env.get('BLOB_READ_WRITE_TOKEN') or os.environ.get('BLOB_READ_WRITE_TOKEN')
+        if blob_token:
+            raw_bytes = file.read()
+            try:
+                blob_url = upload_bytes_to_vercel_blob(
+                    f'media/{saved_name}',
+                    raw_bytes,
+                    file.mimetype or 'image/jpeg',
+                    blob_token,
+                )
+            except Exception as exc:
+                return jsonify({'error': str(exc) or 'Vercel Blob upload failed.'}), 500
+            return jsonify({
+                'file': blob_url,
+                'originalName': file.filename,
+                'size': len(raw_bytes),
+                'mimetype': file.mimetype,
+                'url': blob_url,
+            })
+
+        if os.environ.get('VERCEL'):
+            return jsonify({
+                'error': 'Vercel Blob is not configured (missing BLOB_READ_WRITE_TOKEN). Add a Vercel Blob store before uploading on Vercel.'
+            }), 500
+
         save_path = os.path.join(upload_dir, saved_name)
         file.save(save_path)
         size = os.path.getsize(save_path)
@@ -519,7 +571,9 @@ def create_app(options: dict | None = None) -> Flask:
         body = request.get_json(silent=True) or {}
         draft_id = body.get('id')
         html = body.get('html') or ''
-        image = os.path.basename(body['image']) if body.get('image') else None
+        image = _resolve_image_ref(body.get('imageUrl') or body.get('image'))
+        if image and image.startswith(('blob:', 'data:')):
+            return jsonify({'error': 'Local blob/data URLs cannot be saved. Upload the image first.'}), 400
         text = to_text(html)
         if not text and not image:
             return jsonify({'error': 'Write post content or attach an image before saving a draft.'}), 400
@@ -591,13 +645,19 @@ def create_app(options: dict | None = None) -> Flask:
             return jsonify({'error': 'Select at least one platform to publish.'}), 400
 
         html = body.get('html') or ''
-        image = os.path.basename(body['image']) if body.get('image') else None
+        image = _resolve_image_ref(body.get('imageUrl') or body.get('image'))
         text = to_text(html)
         if not text and not image:
             return jsonify({'error': 'Write post content or attach an image before publishing.'}), 400
 
-        if image and not os.path.exists(os.path.join(upload_dir, image)):
-            return jsonify({'error': 'Uploaded image could not be found. Please re-upload.'}), 400
+        if image:
+            if image.startswith(('blob:', 'data:')):
+                return jsonify({'error': 'Cannot publish a temporary blob/data URL. Please upload the image first.'}), 400
+            if not is_valid_http_url(image):
+                if os.environ.get('VERCEL'):
+                    return jsonify({'error': 'On Vercel, images must be uploaded to Vercel Blob (public HTTPS URL). Please re-upload.'}), 400
+                if not os.path.exists(os.path.join(upload_dir, image)):
+                    return jsonify({'error': 'Uploaded image could not be found. Please re-upload.'}), 400
 
         category = body.get('category') if body.get('category') in VALID_CATEGORIES else 'general'
         cta_type = body.get('ctaType') if body.get('ctaType') in GMB_CTA_TYPES else None
