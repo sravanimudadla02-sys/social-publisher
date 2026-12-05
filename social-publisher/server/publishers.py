@@ -83,6 +83,8 @@ CONFIGURABLE_ENV_KEYS = [
     'META_PAGE_ID',
     'META_PAGE_TOKEN',
     'META_IG_USER_ID',
+    'LINKEDIN_CLIENT_ID',
+    'LINKEDIN_CLIENT_SECRET',
     'LINKEDIN_TOKEN',
     'LINKEDIN_AUTHOR_URN',
     'LINKEDIN_VERSION',
@@ -97,6 +99,7 @@ SECRET_KEYS = {
     'IG_APP_SECRET',
     'IG_USER_TOKEN',
     'META_PAGE_TOKEN',
+    'LINKEDIN_CLIENT_SECRET',
     'LINKEDIN_TOKEN',
     'GOOGLE_CLIENT_SECRET',
     'GOOGLE_REFRESH_TOKEN',
@@ -224,11 +227,30 @@ def get_platform_config(env: dict) -> dict:
     for key, meta in PLATFORM_META.items():
         if key == 'instagram' and env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'):
             missing_env = []
+        elif key == 'linkedin' and env.get('LINKEDIN_TOKEN'):
+            missing_env = []
+        elif key == 'gmb' and env.get('GOOGLE_CLIENT_ID') and env.get('GOOGLE_CLIENT_SECRET') and env.get('GOOGLE_REFRESH_TOKEN'):
+            missing_env = []
         else:
             missing_env = [k for k in meta['requiredEnv'] if not env.get(k)]
         account_name = env.get(meta['accountNameEnv']) or meta['defaultAccountName']
         raw_url = env.get(meta['accountUrlEnv']) or ''
         account_url = raw_url if is_valid_http_url(raw_url) else meta['defaultAccountUrl']
+        if key == 'instagram':
+            oauth_ready = bool(env.get('IG_APP_ID') and env.get('IG_APP_SECRET'))
+            oauth_connected = bool(
+                (env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'))
+                or (env.get('META_PAGE_TOKEN') and env.get('META_IG_USER_ID'))
+            )
+        elif key == 'linkedin':
+            oauth_ready = bool(env.get('LINKEDIN_CLIENT_ID') and env.get('LINKEDIN_CLIENT_SECRET'))
+            oauth_connected = bool(env.get('LINKEDIN_TOKEN'))
+        elif key == 'gmb':
+            oauth_ready = bool(env.get('GOOGLE_CLIENT_ID') and env.get('GOOGLE_CLIENT_SECRET'))
+            oauth_connected = bool(env.get('GOOGLE_REFRESH_TOKEN'))
+        else:
+            oauth_ready = False
+            oauth_connected = False
         platforms[key] = {
             'key': meta['key'],
             'name': meta['name'],
@@ -239,11 +261,8 @@ def get_platform_config(env: dict) -> dict:
             'requiresImage': meta['requiresImage'],
             'configured': len(missing_env) == 0,
             'missingEnv': missing_env,
-            'oauthReady': bool(env.get('IG_APP_ID') and env.get('IG_APP_SECRET')) if key == 'instagram' else False,
-            'oauthConnected': bool(
-                (env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'))
-                or (env.get('META_PAGE_TOKEN') and env.get('META_IG_USER_ID'))
-            ) if key == 'instagram' else False,
+            'oauthReady': oauth_ready,
+            'oauthConnected': oauth_connected,
         }
 
     fields = {}
@@ -470,6 +489,22 @@ def _ensure_jpeg_for_instagram(post: dict, base_url: str, env: dict | None = Non
     return image_url
 
 
+def _resolve_ig_user_id_from_page(page_id: str, token: str) -> str | None:
+    """Looks up an Instagram Business account linked to META_PAGE_ID when META_IG_USER_ID is omitted."""
+    try:
+        info, _ = _call_api(
+            'GET',
+            f'https://graph.facebook.com/v21.0/{page_id}',
+            params={'fields': 'instagram_business_account', 'access_token': token},
+        )
+        ig_acc = info.get('instagram_business_account') or {}
+        if ig_acc.get('id'):
+            return str(ig_acc['id'])
+    except Exception:
+        pass
+    return None
+
+
 def _publish_instagram(post: dict, env: dict) -> dict:
     use_ig_login = bool(env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'))
     if use_ig_login:
@@ -477,9 +512,22 @@ def _publish_instagram(post: dict, env: dict) -> dict:
         token = env['IG_USER_TOKEN']
         graph_host = 'https://graph.instagram.com/v21.0'
     else:
-        _require_env(env, 'META_IG_USER_ID', 'META_PAGE_TOKEN')
-        ig_user_id = env['META_IG_USER_ID']
-        token = env['META_PAGE_TOKEN']
+        token = env.get('META_PAGE_TOKEN')
+        ig_user_id = env.get('META_IG_USER_ID')
+        if not ig_user_id and env.get('META_PAGE_ID') and token:
+            ig_user_id = _resolve_ig_user_id_from_page(env['META_PAGE_ID'], token)
+        if not ig_user_id or not token:
+            missing = []
+            if not ig_user_id:
+                missing.append('META_IG_USER_ID')
+            if not token:
+                missing.append('META_PAGE_TOKEN')
+            hint = (
+                f" (Facebook Page {env['META_PAGE_ID']} has no linked Instagram Business/Creator account)"
+                if not ig_user_id and env.get('META_PAGE_ID') and token
+                else ''
+            )
+            raise RuntimeError(f"Missing credentials: {', '.join(missing)}{hint}")
         graph_host = 'https://graph.facebook.com/v21.0'
 
     image_url = post.get('image_url')
@@ -533,8 +581,65 @@ def _publish_instagram(post: dict, env: dict) -> dict:
     return {'id': media_id, 'url': permalink}
 
 
+def resolve_linkedin_author_urn(token: str) -> tuple[str | None, str | None]:
+    """Resolves the LinkedIn member Author URN and display name from an OAuth Bearer token."""
+    headers = {'Authorization': f'Bearer {token}'}
+    try:
+        info, _ = _call_api('GET', 'https://api.linkedin.com/v2/userinfo', headers=headers)
+        if info.get('sub'):
+            return f"urn:li:person:{info['sub']}", info.get('name') or info.get('email')
+    except Exception:
+        pass
+    try:
+        me, _ = _call_api('GET', 'https://api.linkedin.com/v2/me', headers=headers)
+        if me.get('id'):
+            full = ' '.join(p for p in [me.get('localizedFirstName'), me.get('localizedLastName')] if p).strip()
+            return f"urn:li:person:{me['id']}", full or None
+    except Exception:
+        pass
+    return None, None
+
+
+def resolve_gmb_account_and_location(access_token: str) -> tuple[str | None, str | None, str | None]:
+    """Resolves the first GMB Account ID, Location ID, and storefront title using an access token."""
+    headers = {'Authorization': f'Bearer {access_token}'}
+    acc_data, _ = _call_api(
+        'GET',
+        'https://mybusinessaccountmanagement.googleapis.com/v1/accounts',
+        headers=headers,
+    )
+    accounts = acc_data.get('accounts') or []
+    if not accounts:
+        return None, None, None
+    acc_name = accounts[0].get('name') or ''
+    acc_id = acc_name.split('/')[-1] if acc_name else None
+    if not acc_id:
+        return None, None, None
+
+    loc_data, _ = _call_api(
+        'GET',
+        f'https://mybusinessbusinessinformation.googleapis.com/v1/accounts/{acc_id}/locations',
+        headers=headers,
+        params={'readMask': 'name,title'},
+    )
+    locations = loc_data.get('locations') or []
+    if not locations:
+        return acc_id, None, accounts[0].get('accountName')
+    loc_name = locations[0].get('name') or ''
+    loc_id = loc_name.split('/')[-1] if loc_name else None
+    return acc_id, loc_id, locations[0].get('title') or accounts[0].get('accountName')
+
+
 def _publish_linkedin(post: dict, env: dict) -> dict:
-    _require_env(env, 'LINKEDIN_TOKEN', 'LINKEDIN_AUTHOR_URN')
+    _require_env(env, 'LINKEDIN_TOKEN')
+    author_urn = env.get('LINKEDIN_AUTHOR_URN')
+    if not author_urn:
+        author_urn, _ = resolve_linkedin_author_urn(env['LINKEDIN_TOKEN'])
+    if not author_urn:
+        raise RuntimeError(
+            'Missing LINKEDIN_AUTHOR_URN and could not auto-detect it from LINKEDIN_TOKEN (ensure openid/profile scope or paste urn:li:person:... manually).'
+        )
+
     headers = {
         'Authorization': f"Bearer {env['LINKEDIN_TOKEN']}",
         'Linkedin-Version': env.get('LINKEDIN_VERSION') or '202511',
@@ -550,7 +655,7 @@ def _publish_linkedin(post: dict, env: dict) -> dict:
             'POST',
             'https://api.linkedin.com/rest/images?action=initializeUpload',
             headers=headers,
-            json={'initializeUploadRequest': {'owner': env['LINKEDIN_AUTHOR_URN']}},
+            json={'initializeUploadRequest': {'owner': author_urn}},
         )
         upload_url = init_data['value']['uploadUrl']
         media_urn = init_data['value']['image']
@@ -563,7 +668,7 @@ def _publish_linkedin(post: dict, env: dict) -> dict:
         )
 
     payload = {
-        'author': env['LINKEDIN_AUTHOR_URN'],
+        'author': author_urn,
         'commentary': post.get('text', ''),
         'visibility': 'PUBLIC',
         'distribution': {
@@ -583,7 +688,7 @@ def _publish_linkedin(post: dict, env: dict) -> dict:
 
 
 def _publish_gmb(post: dict, env: dict) -> dict:
-    _require_env(env, 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN', 'GMB_ACCOUNT_ID', 'GMB_LOCATION_ID')
+    _require_env(env, 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN')
     image_url = post.get('image_url')
     if image_url and not is_public_url(image_url):
         raise RuntimeError(
@@ -596,6 +701,18 @@ def _publish_gmb(post: dict, env: dict) -> dict:
         'refresh_token': env['GOOGLE_REFRESH_TOKEN'],
         'grant_type': 'refresh_token',
     })
+    access_token = tok_data['access_token']
+
+    account_id = env.get('GMB_ACCOUNT_ID')
+    location_id = env.get('GMB_LOCATION_ID')
+    if not account_id or not location_id:
+        auto_acc, auto_loc, _ = resolve_gmb_account_and_location(access_token)
+        account_id = account_id or auto_acc
+        location_id = location_id or auto_loc
+    if not account_id or not location_id:
+        raise RuntimeError(
+            'Missing GMB_ACCOUNT_ID / GMB_LOCATION_ID and no Google Business Profile location was found for this Google account.'
+        )
 
     body = {
         'languageCode': 'en',
@@ -613,13 +730,13 @@ def _publish_gmb(post: dict, env: dict) -> dict:
         body['media'] = [{'mediaFormat': 'PHOTO', 'sourceUrl': image_url}]
 
     endpoint = (
-        f"https://mybusiness.googleapis.com/v4/accounts/{env['GMB_ACCOUNT_ID']}"
-        f"/locations/{env['GMB_LOCATION_ID']}/localPosts"
+        f'https://mybusiness.googleapis.com/v4/accounts/{account_id}'
+        f'/locations/{location_id}/localPosts'
     )
     data, _ = _call_api(
         'POST',
         endpoint,
-        headers={'Authorization': f"Bearer {tok_data['access_token']}", 'Content-Type': 'application/json'},
+        headers={'Authorization': f'Bearer {access_token}', 'Content-Type': 'application/json'},
         json=body,
     )
     fallback_url = env.get('GMB_ACCOUNT_URL') if is_valid_http_url(env.get('GMB_ACCOUNT_URL') or '') else 'https://business.google.com/'

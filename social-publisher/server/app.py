@@ -22,6 +22,8 @@ from .publishers import (
     get_platform_config,
     is_valid_http_url,
     publish as default_publish,
+    resolve_gmb_account_and_location,
+    resolve_linkedin_author_urn,
     to_text,
     upload_bytes_to_vercel_blob,
     validate_post,
@@ -294,6 +296,20 @@ def create_app(options: dict | None = None) -> Flask:
             (key, value),
         )
 
+    def _create_oauth_state(db_key: str) -> str:
+        state_token = secrets.token_urlsafe(24)
+        with db.connect() as conn:
+            _upsert_setting(conn, db_key, state_token)
+        return state_token
+
+    def _consume_oauth_state(db_key: str, cookie_name: str, state: str) -> bool:
+        cookie_state = request.cookies.get(cookie_name) or ''
+        with db.connect() as conn:
+            row = conn.execute('SELECT value FROM settings WHERE key = ?', (db_key,)).fetchone()
+            expected_state = row['value'] if row else ''
+            conn.execute('DELETE FROM settings WHERE key = ?', (db_key,))
+        return bool(state) and (state == expected_state or state == cookie_state)
+
     @app.get('/auth/instagram/start')
     def instagram_oauth_start():
         env = _effective_env(db, base_env)
@@ -471,6 +487,178 @@ def create_app(options: dict | None = None) -> Flask:
 
             resp = redirect(f'/?ig_connected={quote(username or ig_user_id)}')
             resp.delete_cookie('ig_oauth_state')
+            _write_cfg_cookie(resp, db, base_env)
+            return resp
+        except Exception as exc:
+            return redirect(f'/?auth_error={quote(str(exc))}')
+
+    @app.get('/auth/linkedin/start')
+    def linkedin_oauth_start():
+        env = _effective_env(db, base_env)
+        client_id = env.get('LINKEDIN_CLIENT_ID')
+        client_secret = env.get('LINKEDIN_CLIENT_SECRET')
+        if not client_id or not client_secret:
+            msg = quote('Enter LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET first (or paste LINKEDIN_TOKEN directly).')
+            return redirect(f'/?auth_error={msg}')
+
+        state_token = _create_oauth_state('LI_OAUTH_STATE')
+        redirect_uri = f'{_request_origin()}/auth/linkedin/callback'
+        params = urlencode({
+            'response_type': 'code',
+            'client_id': client_id,
+            'redirect_uri': redirect_uri,
+            'scope': 'openid profile w_member_social',
+            'state': state_token,
+        })
+        resp = redirect(f'https://www.linkedin.com/oauth/v2/authorization?{params}')
+        resp.set_cookie('li_oauth_state', state_token, max_age=600, httponly=True, samesite='Lax')
+        return resp
+
+    @app.get('/auth/linkedin/callback')
+    def linkedin_oauth_callback():
+        err = request.args.get('error_description') or request.args.get('error')
+        if err:
+            return redirect(f'/?auth_error={quote(err)}')
+
+        code = request.args.get('code') or ''
+        state = request.args.get('state') or ''
+        if not code or not _consume_oauth_state('LI_OAUTH_STATE', 'li_oauth_state', state):
+            resp = redirect(f"/?auth_error={quote('Invalid or expired LinkedIn login state. Please try again.')}")
+            resp.delete_cookie('li_oauth_state')
+            return resp
+
+        env = _effective_env(db, base_env)
+        client_id = env.get('LINKEDIN_CLIENT_ID')
+        client_secret = env.get('LINKEDIN_CLIENT_SECRET')
+        if not client_id or not client_secret:
+            return redirect(f"/?auth_error={quote('Missing LINKEDIN_CLIENT_ID or LINKEDIN_CLIENT_SECRET.')}")
+
+        redirect_uri = f'{_request_origin()}/auth/linkedin/callback'
+        try:
+            tok_resp = requests.post(
+                'https://www.linkedin.com/oauth/v2/accessToken',
+                data={
+                    'grant_type': 'authorization_code',
+                    'code': code,
+                    'redirect_uri': redirect_uri,
+                    'client_id': client_id,
+                    'client_secret': client_secret,
+                },
+                timeout=20,
+            )
+            tok_json = tok_resp.json()
+            if not tok_resp.ok or 'access_token' not in tok_json:
+                detail = tok_json.get('error_description') or tok_json.get('error') or tok_resp.text[:180]
+                return redirect(f'/?auth_error={quote(detail)}')
+
+            access_token = tok_json['access_token']
+            author_urn, display_name = resolve_linkedin_author_urn(access_token)
+            with db.connect() as conn:
+                _upsert_setting(conn, 'LINKEDIN_TOKEN', access_token)
+                if author_urn:
+                    _upsert_setting(conn, 'LINKEDIN_AUTHOR_URN', author_urn)
+                if display_name:
+                    _upsert_setting(conn, 'LINKEDIN_ACCOUNT_NAME', display_name)
+                _upsert_setting(conn, 'PUBLISH_MODE', 'live')
+
+            resp = redirect(f'/?li_connected={quote(display_name or author_urn or "linkedin")}')
+            resp.delete_cookie('li_oauth_state')
+            _write_cfg_cookie(resp, db, base_env)
+            return resp
+        except Exception as exc:
+            return redirect(f'/?auth_error={quote(str(exc))}')
+
+    @app.get('/auth/google/start')
+    def google_oauth_start():
+        env = _effective_env(db, base_env)
+        client_id = env.get('GOOGLE_CLIENT_ID')
+        client_secret = env.get('GOOGLE_CLIENT_SECRET')
+        if not client_id or not client_secret:
+            msg = quote('Enter GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET first to connect Google Business Profile.')
+            return redirect(f'/?auth_error={msg}')
+
+        state_token = _create_oauth_state('GMB_OAUTH_STATE')
+        redirect_uri = f'{_request_origin()}/auth/google/callback'
+        params = urlencode({
+            'client_id': client_id,
+            'redirect_uri': redirect_uri,
+            'response_type': 'code',
+            'scope': 'https://www.googleapis.com/auth/business.manage',
+            'access_type': 'offline',
+            'prompt': 'consent',
+            'include_granted_scopes': 'true',
+            'state': state_token,
+        })
+        resp = redirect(f'https://accounts.google.com/o/oauth2/v2/auth?{params}')
+        resp.set_cookie('gmb_oauth_state', state_token, max_age=600, httponly=True, samesite='Lax')
+        return resp
+
+    @app.get('/auth/google/callback')
+    def google_oauth_callback():
+        err = request.args.get('error_description') or request.args.get('error')
+        if err:
+            return redirect(f'/?auth_error={quote(err)}')
+
+        code = request.args.get('code') or ''
+        state = request.args.get('state') or ''
+        if not code or not _consume_oauth_state('GMB_OAUTH_STATE', 'gmb_oauth_state', state):
+            resp = redirect(f"/?auth_error={quote('Invalid or expired Google login state. Please try again.')}")
+            resp.delete_cookie('gmb_oauth_state')
+            return resp
+
+        env = _effective_env(db, base_env)
+        client_id = env.get('GOOGLE_CLIENT_ID')
+        client_secret = env.get('GOOGLE_CLIENT_SECRET')
+        if not client_id or not client_secret:
+            return redirect(f"/?auth_error={quote('Missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET.')}")
+
+        redirect_uri = f'{_request_origin()}/auth/google/callback'
+        try:
+            tok_resp = requests.post(
+                'https://oauth2.googleapis.com/token',
+                data={
+                    'code': code,
+                    'client_id': client_id,
+                    'client_secret': client_secret,
+                    'redirect_uri': redirect_uri,
+                    'grant_type': 'authorization_code',
+                },
+                timeout=20,
+            )
+            tok_json = tok_resp.json()
+            if not tok_resp.ok or 'access_token' not in tok_json:
+                detail = tok_json.get('error_description') or tok_json.get('error') or tok_resp.text[:180]
+                return redirect(f'/?auth_error={quote(detail)}')
+
+            refresh_token = tok_json.get('refresh_token') or env.get('GOOGLE_REFRESH_TOKEN') or ''
+            if not refresh_token:
+                return redirect(
+                    f"/?auth_error={quote('Google did not return a refresh_token. Revoke app access in your Google Account and reconnect with consent.')}"
+                )
+
+            acc_id = env.get('GMB_ACCOUNT_ID') or ''
+            loc_id = env.get('GMB_LOCATION_ID') or ''
+            title = ''
+            try:
+                auto_acc, auto_loc, auto_title = resolve_gmb_account_and_location(tok_json['access_token'])
+                acc_id = acc_id or (auto_acc or '')
+                loc_id = loc_id or (auto_loc or '')
+                title = auto_title or ''
+            except Exception:
+                pass
+
+            with db.connect() as conn:
+                _upsert_setting(conn, 'GOOGLE_REFRESH_TOKEN', refresh_token)
+                if acc_id:
+                    _upsert_setting(conn, 'GMB_ACCOUNT_ID', acc_id)
+                if loc_id:
+                    _upsert_setting(conn, 'GMB_LOCATION_ID', loc_id)
+                if title:
+                    _upsert_setting(conn, 'GMB_ACCOUNT_NAME', title)
+                _upsert_setting(conn, 'PUBLISH_MODE', 'live')
+
+            resp = redirect(f'/?gmb_connected={quote(title or loc_id or "gmb")}')
+            resp.delete_cookie('gmb_oauth_state')
             _write_cfg_cookie(resp, db, base_env)
             return resp
         except Exception as exc:

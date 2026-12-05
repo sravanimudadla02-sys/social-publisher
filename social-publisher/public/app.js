@@ -1036,6 +1036,15 @@
         placeholder: '@yourshop or https://www.instagram.com/yourshop/',
         nameEnv: 'IG_ACCOUNT_NAME',
         urlEnv: 'IG_ACCOUNT_URL',
+        oauth: {
+          startUrl: '/auth/instagram/start',
+          callbackPath: '/auth/instagram/callback',
+          focusInputId: 'cfg-instagram-IG_APP_ID',
+          connectedLabel: 'Connected via Instagram OAuth',
+          connectLabel: 'Login with Instagram',
+          reconnectLabel: 'Reconnect Instagram Login',
+          setupLabel: 'Save App ID/Secret & Login'
+        },
         apiFields: [
           ['IG_APP_ID', 'Meta / Instagram App ID (for 1-click Login)'],
           ['IG_APP_SECRET', 'Meta / Instagram App Secret'],
@@ -1061,12 +1070,21 @@
         placeholder: 'Business name or https://business.google.com/...',
         nameEnv: 'GMB_ACCOUNT_NAME',
         urlEnv: 'GMB_ACCOUNT_URL',
+        oauth: {
+          startUrl: '/auth/google/start',
+          callbackPath: '/auth/google/callback',
+          focusInputId: 'cfg-gmb-GOOGLE_CLIENT_ID',
+          connectedLabel: 'Connected via Google OAuth',
+          connectLabel: 'Login with Google',
+          reconnectLabel: 'Reconnect Google Login',
+          setupLabel: 'Save Client ID/Secret & Login'
+        },
         apiFields: [
           ['GOOGLE_CLIENT_ID', 'Google OAuth Client ID'],
           ['GOOGLE_CLIENT_SECRET', 'Google OAuth Client Secret'],
-          ['GOOGLE_REFRESH_TOKEN', 'Google OAuth Refresh Token'],
-          ['GMB_ACCOUNT_ID', 'GMB Account ID'],
-          ['GMB_LOCATION_ID', 'GMB Location ID']
+          ['GOOGLE_REFRESH_TOKEN', 'Google OAuth Refresh Token (auto-filled by OAuth)'],
+          ['GMB_ACCOUNT_ID', 'GMB Account ID (auto-detected if blank)'],
+          ['GMB_LOCATION_ID', 'GMB Location ID (auto-detected if blank)']
         ]
       },
       {
@@ -1074,9 +1092,20 @@
         placeholder: 'yourname or https://www.linkedin.com/in/yourname/',
         nameEnv: 'LINKEDIN_ACCOUNT_NAME',
         urlEnv: 'LINKEDIN_ACCOUNT_URL',
+        oauth: {
+          startUrl: '/auth/linkedin/start',
+          callbackPath: '/auth/linkedin/callback',
+          focusInputId: 'cfg-linkedin-LINKEDIN_CLIENT_ID',
+          connectedLabel: 'Connected via LinkedIn OAuth',
+          connectLabel: 'Login with LinkedIn',
+          reconnectLabel: 'Reconnect LinkedIn Login',
+          setupLabel: 'Save Client ID/Secret & Login'
+        },
         apiFields: [
-          ['LINKEDIN_TOKEN', 'LinkedIn OAuth Bearer Token'],
-          ['LINKEDIN_AUTHOR_URN', 'LinkedIn Author URN (urn:li:person:...)']
+          ['LINKEDIN_CLIENT_ID', 'LinkedIn App Client ID (for 1-click Login)'],
+          ['LINKEDIN_CLIENT_SECRET', 'LinkedIn App Client Secret'],
+          ['LINKEDIN_TOKEN', 'LinkedIn OAuth Bearer Token (auto-filled by OAuth)'],
+          ['LINKEDIN_AUTHOR_URN', 'LinkedIn Author URN (auto-detected if blank)']
         ]
       }
     ];
@@ -1129,13 +1158,13 @@
                 <label for="cfg-profile-${sec.key}">Profile Handle or Link</label>
                 <input id="cfg-profile-${sec.key}" data-profile-for="${sec.key}" type="text" value="${esc(savedProfile)}" placeholder="${esc(sec.placeholder)}">
               </div>
-              ${sec.key === 'instagram' ? `
+              ${sec.oauth ? `
                 <div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
                   <span style="font-size:0.76rem;color:var(--ink-light)">
-                    ${pMeta.oauthConnected ? 'Connected via Instagram OAuth' : `OAuth Redirect URI: <code>${esc(window.location.origin)}/auth/instagram/callback</code>`}
+                    ${pMeta.oauthConnected ? esc(sec.oauth.connectedLabel) : `OAuth Redirect URI: <code>${esc(window.location.origin)}${esc(sec.oauth.callbackPath)}</code>`}
                   </span>
-                  <button type="button" id="ig-oauth-btn" class="btn btn-secondary btn-sm">
-                    ${pMeta.oauthReady ? (pMeta.oauthConnected ? 'Reconnect Instagram Login' : 'Login with Instagram') : 'Save App ID/Secret &amp; Login'}
+                  <button type="button" class="btn btn-secondary btn-sm oauth-connect-btn" data-oauth-key="${sec.key}">
+                    ${esc(pMeta.oauthReady ? (pMeta.oauthConnected ? sec.oauth.reconnectLabel : sec.oauth.connectLabel) : sec.oauth.setupLabel)}
                   </button>
                 </div>
               ` : ''}
@@ -1204,20 +1233,22 @@
       return res.ok;
     };
 
-    const igOAuthBtn = $('ig-oauth-btn');
-    if (igOAuthBtn) {
-      igOAuthBtn.onclick = async () => {
+    $('config-form').querySelectorAll('.oauth-connect-btn').forEach(btn => {
+      btn.onclick = async () => {
+        const key = btn.dataset.oauthKey;
+        const sec = platformSections.find(s => s.key === key);
+        if (!sec?.oauth) return;
         await saveConfigFromForm();
-        if (state.config?.platforms?.instagram?.oauthReady) {
-          window.location.href = '/auth/instagram/start';
+        if (state.config?.platforms?.[key]?.oauthReady) {
+          window.location.href = sec.oauth.startUrl;
         } else {
           const adv = document.querySelector('#config-form details.sandbox-helper');
           if (adv) adv.open = true;
-          const appInput = $('cfg-instagram-IG_APP_ID');
-          if (appInput) appInput.focus();
+          const focusEl = $(sec.oauth.focusInputId);
+          if (focusEl) focusEl.focus();
         }
       };
-    }
+    });
 
     $('config-form').onsubmit = async e => {
       e.preventDefault();
@@ -1403,8 +1434,10 @@
   // Handle OAuth callback notices
   const urlParams = new URLSearchParams(window.location.search);
   const igUserConnected = urlParams.get('ig_connected');
+  const liUserConnected = urlParams.get('li_connected');
+  const gmbUserConnected = urlParams.get('gmb_connected');
   const authErrorParam = urlParams.get('auth_error');
-  if (igUserConnected) {
+  if (igUserConnected || liUserConnected || gmbUserConnected) {
     window.history.replaceState({}, '', '/');
   } else if (authErrorParam) {
     sessionStorage.removeItem('pendingPublish');
@@ -1435,6 +1468,13 @@
       $('status-card').classList.remove('hide');
       $('status-subtitle').textContent = 'Instagram Connected';
       notice.textContent = `Logged in as @${igUserConnected} via Instagram! Mode is now Live — select Instagram, attach a photo, and click Submit & Publish.`;
+      notice.classList.remove('hide');
+    } else if (liUserConnected || gmbUserConnected) {
+      const label = liUserConnected ? `LinkedIn (${liUserConnected})` : `Google Business Profile (${gmbUserConnected})`;
+      const notice = $('status-notice');
+      $('status-card').classList.remove('hide');
+      $('status-subtitle').textContent = `${label} Connected`;
+      notice.textContent = `Connected ${label}! Mode is now Live — select your platforms and click Submit & Publish.`;
       notice.classList.remove('hide');
     }
   });

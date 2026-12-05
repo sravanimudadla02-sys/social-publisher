@@ -427,6 +427,94 @@ class FlaskApiIntegrationTest(unittest.TestCase):
             self.assertEqual(res['id'], '61597137358766_999')
             self.assertEqual(seen_tokens, ['user_tok', 'real_page_tok'])
 
+    def test_instagram_auto_resolves_linked_ig_user_id_from_facebook_page(self):
+        env = {'META_PAGE_ID': 'page_555', 'META_PAGE_TOKEN': 'page_tok'}
+
+        def fake_call(method, url, **kwargs):
+            if method == 'GET' and url.endswith('/page_555'):
+                return {'instagram_business_account': {'id': 'ig_linked_999'}}, {}
+            if url.endswith('/ig_linked_999/media'):
+                return {'id': 'creation_5'}, {}
+            if url.endswith('/creation_5'):
+                return {'status_code': 'FINISHED'}, {}
+            if url.endswith('/ig_linked_999/media_publish'):
+                return {'id': 'media_5'}, {}
+            return {'permalink': 'https://www.instagram.com/p/linked/'}, {}
+
+        with patch('server.publishers._call_api', side_effect=fake_call):
+            res = _publish_instagram(
+                {'text': 'Linked IG post', 'image_url': 'https://demo.example.com/uploads/pic.jpg'},
+                env,
+            )
+            self.assertEqual(res['id'], 'media_5')
+            self.assertEqual(res['url'], 'https://www.instagram.com/p/linked/')
+
+    def test_linkedin_and_gmb_oauth_and_auto_id_resolution(self):
+        # LinkedIn OAuth
+        self.client.put('/api/config', json={
+            'values': {'LINKEDIN_CLIENT_ID': 'li_cid', 'LINKEDIN_CLIENT_SECRET': 'li_sec'},
+        })
+        li_start = self.client.get('/auth/linkedin/start')
+        self.assertEqual(li_start.status_code, 302)
+        li_state = parse_qs(urlparse(li_start.headers['Location']).query)['state'][0]
+
+        li_tok_resp = MagicMock(ok=True)
+        li_tok_resp.json.return_value = {'access_token': 'li_oauth_tok_123'}
+        with patch('server.app.requests.post', return_value=li_tok_resp), \
+             patch('server.app.resolve_linkedin_author_urn', return_value=('urn:li:person:auto1', 'Jane Doe')):
+            li_cb = self.client.get(f'/auth/linkedin/callback?code=li_code&state={li_state}')
+            self.assertEqual(li_cb.status_code, 302)
+            self.assertIn('li_connected=Jane', li_cb.headers['Location'])
+
+        # Google Business Profile OAuth
+        self.client.put('/api/config', json={
+            'values': {'GOOGLE_CLIENT_ID': 'g_cid', 'GOOGLE_CLIENT_SECRET': 'g_sec'},
+        })
+        g_start = self.client.get('/auth/google/start')
+        self.assertEqual(g_start.status_code, 302)
+        g_state = parse_qs(urlparse(g_start.headers['Location']).query)['state'][0]
+
+        g_tok_resp = MagicMock(ok=True)
+        g_tok_resp.json.return_value = {'access_token': 'g_acc_1', 'refresh_token': 'g_ref_tok_1'}
+        with patch('server.app.requests.post', return_value=g_tok_resp), \
+             patch('server.app.resolve_gmb_account_and_location', return_value=('acc_77', 'loc_88', 'My Cafe')):
+            g_cb = self.client.get(f'/auth/google/callback?code=g_code&state={g_state}')
+            self.assertEqual(g_cb.status_code, 302)
+            self.assertIn('gmb_connected=My%20Cafe', g_cb.headers['Location'])
+
+        cfg = self.client.get('/api/config').get_json()
+        self.assertTrue(cfg['platforms']['linkedin']['oauthConnected'])
+        self.assertTrue(cfg['platforms']['linkedin']['configured'])
+        self.assertTrue(cfg['platforms']['gmb']['oauthConnected'])
+        self.assertTrue(cfg['platforms']['gmb']['configured'])
+
+        # Auto-resolve LinkedIn Author URN and GMB Account/Location during publish when omitted
+        def fake_li_auto(method, url, **kwargs):
+            if 'userinfo' in url:
+                return {'sub': 'member99', 'name': 'Jane Doe'}, {}
+            return {}, {'x-restli-id': 'urn:li:share:auto_1'}
+
+        with patch('server.publishers._call_api', side_effect=fake_li_auto):
+            res_li = _publish_linkedin({'text': 'Hello LinkedIn'}, {'LINKEDIN_TOKEN': 'tok_only'})
+            self.assertEqual(res_li['id'], 'urn:li:share:auto_1')
+
+        def fake_gmb_auto(method, url, **kwargs):
+            if 'oauth2.googleapis.com' in url:
+                return {'access_token': 'g_access'}, {}
+            if 'mybusinessaccountmanagement' in url:
+                return {'accounts': [{'name': 'accounts/901', 'accountName': 'My Biz'}]}, {}
+            if 'mybusinessbusinessinformation' in url:
+                return {'locations': [{'name': 'locations/902', 'title': 'Main Branch'}]}, {}
+            self.assertIn('/accounts/901/locations/902/localPosts', url)
+            return {'name': 'accounts/901/locations/902/localPosts/1', 'searchUrl': 'https://g.co/post/auto'}, {}
+
+        with patch('server.publishers._call_api', side_effect=fake_gmb_auto):
+            res_gmb = _publish_gmb(
+                {'text': 'Hello GMB'},
+                {'GOOGLE_CLIENT_ID': 'c', 'GOOGLE_CLIENT_SECRET': 's', 'GOOGLE_REFRESH_TOKEN': 'r'},
+            )
+            self.assertEqual(res_gmb['url'], 'https://g.co/post/auto')
+
 
 if __name__ == '__main__':
     unittest.main()
