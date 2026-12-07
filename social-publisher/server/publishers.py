@@ -277,7 +277,7 @@ def get_platform_config(env: dict) -> dict:
         }
 
     has_rw = bool(env.get('BLOB_READ_WRITE_TOKEN'))
-    has_oidc = bool(env.get('VERCEL_OIDC_TOKEN'))
+    has_oidc = bool(env.get('VERCEL_OIDC_TOKEN') or env.get('BLOB_STORE_ID'))
     has_webhook_key = bool(env.get('BLOB_WEBHOOK_PUBLIC_KEY'))
     blob_mode = 'client' if has_rw else ('presigned' if (has_oidc and has_webhook_key) else 'none')
 

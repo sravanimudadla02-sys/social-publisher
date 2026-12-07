@@ -521,7 +521,7 @@ class FlaskApiIntegrationTest(unittest.TestCase):
         self.assertEqual(cfg_client['blobUploadMode'], 'client')
 
         cfg_presigned = get_platform_config({
-            'VERCEL_OIDC_TOKEN': 'oidc_tok',
+            'BLOB_STORE_ID': 'store_123',
             'BLOB_WEBHOOK_PUBLIC_KEY': '-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----',
         })
         self.assertTrue(cfg_presigned['blobUploadEnabled'])

@@ -1,4 +1,4 @@
-(() => {
+node--check public / app.js(() => {
   const $ = id => document.getElementById(id);
 
   const PLATFORMS = {
@@ -487,8 +487,8 @@
       return showError(msg);
     }
 
-    const useBlobClient = Boolean(state.config?.isVercel || state.config?.blobUploadEnabled);
-    const maxBytes = useBlobClient ? MAX_VERCEL_BLOB_BYTES : 8 * 1024 * 1024;
+    const useBlobClient = Boolean(state.config?.isVercel);
+    const maxBytes = (useBlobClient || state.config?.blobUploadEnabled) ? MAX_VERCEL_BLOB_BYTES : 8 * 1024 * 1024;
     if (file.size > maxBytes) {
       const msg = `Image is ${formatBytes(file.size)}; maximum allowed is ${formatBytes(maxBytes)}.`;
       setUploadError(msg);

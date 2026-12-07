@@ -20,14 +20,18 @@ function isAllowedImageName(pathname) {
 
 export async function POST(request) {
   const hasRwToken = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
-  const hasOidc = Boolean(process.env.VERCEL_OIDC_TOKEN);
+  const hasOidc = Boolean(
+    process.env.VERCEL_OIDC_TOKEN ||
+      request.headers.get('x-vercel-oidc-token') ||
+      process.env.BLOB_STORE_ID,
+  );
   const webhookPublicKey = process.env.BLOB_WEBHOOK_PUBLIC_KEY || undefined;
 
   if (!hasRwToken && !hasOidc) {
     return Response.json(
       {
         error:
-          'Vercel Blob is not configured. Connect your Blob store in Vercel Project Settings → Storage (sets BLOB_READ_WRITE_TOKEN or VERCEL_OIDC_TOKEN + BLOB_WEBHOOK_PUBLIC_KEY).',
+          'Vercel Blob is not configured. Connect your Blob store in Vercel Project Settings → Storage (sets BLOB_READ_WRITE_TOKEN or BLOB_STORE_ID + BLOB_WEBHOOK_PUBLIC_KEY).',
       },
       { status: 500 },
     );
@@ -60,13 +64,15 @@ export async function POST(request) {
               throw new Error('Only JPG, PNG, or WebP images are allowed.');
             }
             const token = await issueSignedToken({
-              pathname,
+              pathname: '*',
               operations: ['put'],
-              validUntil: Date.now() + 60 * 1000,
+              validUntil: Date.now() + 5 * 60 * 1000,
+              allowedContentTypes: ALLOWED_MIME_TYPES,
             });
             return {
               token,
               urlOptions: {
+                access: 'public',
                 allowedContentTypes: ALLOWED_MIME_TYPES,
                 addRandomSuffix: true,
                 maximumSizeInBytes: MAX_CLIENT_UPLOAD_BYTES,
