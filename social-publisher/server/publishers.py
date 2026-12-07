@@ -498,20 +498,34 @@ def _ensure_jpeg_for_instagram(post: dict, base_url: str, env: dict | None = Non
     return image_url
 
 
-def _resolve_ig_user_id_from_page(page_id: str, token: str) -> str | None:
-    """Looks up an Instagram Business account linked to META_PAGE_ID when META_IG_USER_ID is omitted."""
-    try:
-        info, _ = _call_api(
-            'GET',
-            f'https://graph.facebook.com/v21.0/{page_id}',
-            params={'fields': 'instagram_business_account', 'access_token': token},
-        )
-        ig_acc = info.get('instagram_business_account') or {}
-        if ig_acc.get('id'):
-            return str(ig_acc['id'])
-    except Exception:
-        pass
-    return None
+def _resolve_ig_user_id_from_page(page_id: str, token: str) -> tuple[str | None, str, str | None]:
+    """Looks up an Instagram Business/Creator account linked to META_PAGE_ID when META_IG_USER_ID is omitted."""
+    last_err = None
+    tried = set()
+    candidates = [token]
+
+    for tok in candidates:
+        if not tok or tok in tried:
+            continue
+        tried.add(tok)
+        try:
+            info, _ = _call_api(
+                'GET',
+                f'https://graph.facebook.com/v21.0/{page_id}',
+                params={'fields': 'instagram_business_account,connected_instagram_account', 'access_token': tok},
+            )
+            ig_acc = info.get('instagram_business_account') or info.get('connected_instagram_account') or {}
+            if ig_acc.get('id'):
+                return str(ig_acc['id']), tok, None
+        except Exception as exc:
+            last_err = str(exc)
+
+        if tok == token:
+            page_tok = _resolve_facebook_page_token(page_id, token)
+            if page_tok and page_tok not in tried:
+                candidates.append(page_tok)
+
+    return None, token, last_err
 
 
 def _publish_instagram(post: dict, env: dict) -> dict:
@@ -523,19 +537,19 @@ def _publish_instagram(post: dict, env: dict) -> dict:
     else:
         token = env.get('META_PAGE_TOKEN')
         ig_user_id = env.get('META_IG_USER_ID')
+        lookup_err = None
         if not ig_user_id and env.get('META_PAGE_ID') and token:
-            ig_user_id = _resolve_ig_user_id_from_page(env['META_PAGE_ID'], token)
+            ig_user_id, token, lookup_err = _resolve_ig_user_id_from_page(env['META_PAGE_ID'], token)
         if not ig_user_id or not token:
             missing = []
             if not ig_user_id:
                 missing.append('META_IG_USER_ID')
             if not token:
                 missing.append('META_PAGE_TOKEN')
-            hint = (
-                f" (Facebook Page {env['META_PAGE_ID']} has no linked Instagram Business/Creator account)"
-                if not ig_user_id and env.get('META_PAGE_ID') and token
-                else ''
-            )
+            hint = ''
+            if not ig_user_id and env.get('META_PAGE_ID') and token:
+                detail = lookup_err or f'Facebook Page {env["META_PAGE_ID"]} returned no linked Instagram Business/Creator account'
+                hint = f' ({detail})'
             raise RuntimeError(f"Missing credentials: {', '.join(missing)}{hint}")
         graph_host = 'https://graph.facebook.com/v21.0'
 
