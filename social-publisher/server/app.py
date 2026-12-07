@@ -115,8 +115,9 @@ def _effective_env(db: Database, base_env: dict) -> dict:
 
 
 def create_app(options: dict | None = None) -> Flask:
-    load_dotenv()
     opts = options or {}
+    if opts.get('env') is None:
+        load_dotenv()
 
     base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
     public_dir = os.path.join(base_dir, 'public')
@@ -730,7 +731,7 @@ def create_app(options: dict | None = None) -> Flask:
         rand = ''.join(random.choices(string.ascii_lowercase + string.digits, k=6))
         saved_name = f'{int(time.time() * 1000)}-{rand}{ext}'
 
-        blob_token = base_env.get('BLOB_READ_WRITE_TOKEN') or os.environ.get('BLOB_READ_WRITE_TOKEN')
+        blob_token = base_env.get('BLOB_READ_WRITE_TOKEN')
         if blob_token:
             raw_bytes = file.read()
             try:
@@ -752,7 +753,7 @@ def create_app(options: dict | None = None) -> Flask:
 
         if os.environ.get('VERCEL'):
             return jsonify({
-                'error': 'Vercel Blob is not configured (missing BLOB_READ_WRITE_TOKEN). Add a Vercel Blob store before uploading on Vercel.'
+                'error': 'Vercel Blob is not configured. Connect a Blob store in Vercel Storage (BLOB_READ_WRITE_TOKEN or BLOB_STORE_ID + BLOB_WEBHOOK_PUBLIC_KEY).'
             }), 500
 
         save_path = os.path.join(upload_dir, saved_name)
