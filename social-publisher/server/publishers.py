@@ -227,7 +227,7 @@ def get_platform_config(env: dict) -> dict:
 
     platforms = {}
     for key, meta in PLATFORM_META.items():
-        if key == 'instagram' and env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'):
+        if key == 'instagram' and env.get('IG_USER_TOKEN'):
             missing_env = []
         elif key == 'linkedin' and env.get('LINKEDIN_TOKEN'):
             missing_env = []
@@ -241,7 +241,7 @@ def get_platform_config(env: dict) -> dict:
         if key == 'instagram':
             oauth_ready = bool(env.get('IG_APP_ID') and env.get('IG_APP_SECRET'))
             oauth_connected = bool(
-                (env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'))
+                env.get('IG_USER_TOKEN')
                 or (env.get('META_PAGE_TOKEN') and env.get('META_IG_USER_ID'))
             )
         elif key == 'linkedin':
@@ -528,11 +528,23 @@ def _resolve_ig_user_id_from_page(page_id: str, token: str) -> tuple[str | None,
     return None, token, last_err
 
 
+def _resolve_ig_login_user_id(token: str) -> str:
+    """Resolves the Instagram Business/Creator user_id from a standalone IG_USER_TOKEN."""
+    info, _ = _call_api(
+        'GET',
+        'https://graph.instagram.com/v21.0/me',
+        params={'fields': 'user_id,username', 'access_token': token},
+    )
+    uid = info.get('user_id') or info.get('id')
+    if not uid:
+        raise RuntimeError('Could not detect Instagram User ID from IG_USER_TOKEN. Reconnect Login with Instagram.')
+    return str(uid)
+
+
 def _publish_instagram(post: dict, env: dict) -> dict:
-    use_ig_login = bool(env.get('IG_USER_TOKEN') and env.get('IG_LOGIN_USER_ID'))
-    if use_ig_login:
-        ig_user_id = env['IG_LOGIN_USER_ID']
+    if env.get('IG_USER_TOKEN'):
         token = env['IG_USER_TOKEN']
+        ig_user_id = env.get('IG_LOGIN_USER_ID') or _resolve_ig_login_user_id(token)
         graph_host = 'https://graph.instagram.com/v21.0'
     else:
         token = env.get('META_PAGE_TOKEN')

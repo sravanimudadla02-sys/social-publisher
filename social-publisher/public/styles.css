@@ -820,6 +820,79 @@ select {
 }
 
 /* Platforms */
+.delivery-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.delivery-mode-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.delivery-mode-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.mode-switch {
+  display: inline-flex;
+  background: #e2e8f0;
+  padding: 3px;
+  border-radius: 999px;
+  gap: 3px;
+}
+
+.mode-switch-btn {
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.mode-switch-btn.active {
+  background: #fff;
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+}
+
+.mode-switch-btn[data-mode="live"].active {
+  background: linear-gradient(135deg, #059669 0%, #0d9488 100%);
+  color: #fff;
+}
+
+.delivery-mode-note {
+  font-size: 0.76rem;
+  color: var(--ink-light);
+}
+
+.badge.warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.plat-api-details {
+  margin-top: 10px;
+  background: #fff;
+}
+
 .platform-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1037,6 +1110,56 @@ select {
 }
 
 /* Status Cards */
+.sandbox-share-kit {
+  margin-bottom: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%);
+  border: 1px solid #fcd34d;
+  display: grid;
+  gap: 8px;
+}
+
+.sandbox-share-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sandbox-share-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #92400e;
+}
+
+.sandbox-share-sub {
+  font-size: 0.76rem;
+  color: #78350f;
+}
+
+.sandbox-share-media {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sandbox-share-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid rgba(146, 64, 14, 0.25);
+  flex-shrink: 0;
+}
+
+.sandbox-share-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
 .status-list {
   display: grid;
   gap: 10px;

@@ -223,6 +223,17 @@
               </div>
             </div>
 
+            <div class="delivery-mode-bar">
+              <div class="delivery-mode-left">
+                <span class="delivery-mode-label">Publishing Mode</span>
+                <div class="mode-switch" role="group" aria-label="Publishing mode">
+                  <button id="quick-mode-sandbox" type="button" class="mode-switch-btn active" data-mode="sandbox">Profile Link + Copy (Sandbox)</button>
+                  <button id="quick-mode-live" type="button" class="mode-switch-btn" data-mode="live">Live Official APIs</button>
+                </div>
+              </div>
+              <span id="delivery-mode-note" class="delivery-mode-note">Simulated mode — copies caption &amp; opens each profile.</span>
+            </div>
+
             <div id="platform-list" class="platform-grid"></div>
 
             <!-- Sandbox Test Helper (visible only in sandbox mode) -->
@@ -263,6 +274,7 @@
               </div>
             </div>
             <div id="status-notice" class="inline-alert warn hide"></div>
+            <div id="sandbox-share-kit" class="sandbox-share-kit hide"></div>
             <div id="status-list" class="status-list"></div>
           </div>
 

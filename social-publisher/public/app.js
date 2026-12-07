@@ -145,9 +145,34 @@
     };
   }
 
+  function updateDeliveryModeBar() {
+    const isLive = state.config?.mode === 'live';
+    const sbBtn = $('quick-mode-sandbox');
+    const liveBtn = $('quick-mode-live');
+    const noteEl = $('delivery-mode-note');
+    if (sbBtn && liveBtn) {
+      sbBtn.classList.toggle('active', !isLive);
+      liveBtn.classList.toggle('active', isLive);
+    }
+    if (noteEl) {
+      if (isLive) {
+        const selected = state.selectedPlatforms;
+        const readyCount = selected.filter(k => state.config?.platforms?.[k]?.configured).length;
+        const needsCount = selected.length - readyCount;
+        noteEl.textContent = needsCount > 0
+          ? `Live API active — ${readyCount} of ${selected.length} selected ready (${needsCount} need credentials).`
+          : `Live API active — ready to post picture & text directly to ${readyCount} selected account(s).`;
+      } else {
+        noteEl.textContent = 'Sandbox mode — simulates delivery, copies caption, and opens your account profiles.';
+      }
+    }
+  }
+
   // Render Platforms
   function renderPlatforms() {
     const textLen = getPlainText().length;
+    const isLive = state.config?.mode === 'live';
+    updateDeliveryModeBar();
     $('platform-list').innerHTML = Object.entries(PLATFORMS).map(([key, p]) => {
       const checked = state.selectedPlatforms.includes(key);
       const over = textLen > p.maxChars;
@@ -155,8 +180,11 @@
       const acct = getAccountInfo(key);
       const pCfg = state.config?.platforms?.[key] || {};
       const statusPill = pCfg.configured
-        ? '<span class="badge success" style="font-size:0.68rem">Live Ready</span>'
-        : '';
+        ? `<span class="badge success" style="font-size:0.68rem">${isLive ? 'Live Ready' : 'API Linked'}</span>`
+        : isLive
+          ? '<span class="badge warn" style="font-size:0.68rem">Setup Needed</span>'
+          : '<span class="badge pending" style="font-size:0.68rem">Profile Link</span>';
+      const cfgBtnLabel = isLive && !pCfg.configured ? 'Connect API' : 'Set account';
       return `
         <label class="platform-card ${checked ? 'selected' : ''}">
           <input type="checkbox" value="${key}" ${checked ? 'checked' : ''}>
@@ -174,7 +202,7 @@
               <span class="plat-account-name" title="${esc(acct.accountName)}">${esc(acct.accountName)}</span>
               <div class="plat-actions">
                 <a class="plat-link" href="${esc(acct.accountUrl)}" target="_blank" rel="noopener" title="Open ${esc(p.name)} account">Open ↗</a>
-                <button type="button" class="plat-cfg-btn" data-cfg-platform="${key}">Set account</button>
+                <button type="button" class="plat-cfg-btn" data-cfg-platform="${key}">${cfgBtnLabel}</button>
               </div>
             </div>
           </div>
@@ -606,11 +634,92 @@
     }
   }
 
+  function renderSandboxShareKit(post) {
+    const kit = $('sandbox-share-kit');
+    if (!kit) return;
+    if (state.config?.mode === 'live' || post?.post_status === 'draft') {
+      kit.classList.add('hide');
+      kit.innerHTML = '';
+      return;
+    }
+
+    const mediaUrl = resolveMediaUrl(post?.imageUrl || post?.image);
+    const caption = post?.text || '';
+    const isHttpMedia = Boolean(mediaUrl && /^https?:\/\//i.test(mediaUrl));
+
+    kit.classList.remove('hide');
+    kit.innerHTML = `
+      <div class="sandbox-share-head">
+        <span class="sandbox-share-title">Profile + Sandbox Share Kit</span>
+        <span class="badge pending">Simulated</span>
+      </div>
+      <div class="sandbox-share-media">
+        ${mediaUrl ? `<img class="sandbox-share-thumb" src="${esc(mediaUrl)}" alt="Post media">` : ''}
+        <div class="sandbox-share-sub">
+          ${caption ? esc(caption.slice(0, 95)) + (caption.length > 95 ? '…' : '') : 'Image-only post ready to share to your connected profiles.'}
+        </div>
+      </div>
+      <div class="sandbox-share-actions">
+        ${caption ? '<button type="button" id="sb-copy-caption-btn" class="btn btn-secondary btn-sm">Copy Caption</button>' : ''}
+        ${mediaUrl ? `<button type="button" id="sb-download-img-btn" class="btn btn-secondary btn-sm">Download Image</button>` : ''}
+        ${isHttpMedia ? '<button type="button" id="sb-copy-img-btn" class="btn btn-secondary btn-sm">Copy Image URL</button>' : ''}
+      </div>
+    `;
+
+    const flashBtn = (btn, doneLabel) => {
+      if (!btn) return;
+      const orig = btn.textContent;
+      btn.textContent = doneLabel;
+      setTimeout(() => { btn.textContent = orig; }, 1600);
+    };
+
+    const copyCapBtn = $('sb-copy-caption-btn');
+    if (copyCapBtn) {
+      copyCapBtn.onclick = async () => {
+        if (!navigator.clipboard?.writeText) return;
+        await navigator.clipboard.writeText(caption);
+        flashBtn(copyCapBtn, 'Copied!');
+      };
+    }
+
+    const copyImgBtn = $('sb-copy-img-btn');
+    if (copyImgBtn) {
+      copyImgBtn.onclick = async () => {
+        if (!navigator.clipboard?.writeText) return;
+        await navigator.clipboard.writeText(mediaUrl);
+        flashBtn(copyImgBtn, 'URL Copied!');
+      };
+    }
+
+    const dlBtn = $('sb-download-img-btn');
+    if (dlBtn && mediaUrl) {
+      dlBtn.onclick = async () => {
+        try {
+          const resp = await fetch(mediaUrl);
+          const blob = await resp.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = objUrl;
+          a.download = post?.image_original_name || 'social-post.jpg';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(objUrl);
+          flashBtn(dlBtn, 'Downloaded!');
+        } catch {
+          window.open(mediaUrl, '_blank', 'noopener');
+        }
+      };
+    }
+  }
+
   function renderPublishStatus(post) {
     state.lastPublishPost = post;
     const card = $('status-card');
     const list = $('status-list');
     card.classList.remove('hide');
+
+    renderSandboxShareKit(post);
 
     const hasFailures = post.results.some(r => r.status === 'failed');
     const succeeded = post.results.filter(r => r.status === 'success');
@@ -696,6 +805,7 @@
     // Show immediate pending status cards
     $('status-card').classList.remove('hide');
     $('status-notice').classList.add('hide');
+    if ($('sandbox-share-kit')) $('sandbox-share-kit').classList.add('hide');
     $('open-all-accounts-btn').classList.add('hide');
     $('retry-all-btn').classList.add('hide');
     $('status-subtitle').textContent = `Publishing to ${platforms.length} platform(s)…`;
@@ -966,10 +1076,26 @@
     if (!res.ok) return showError(data.error || 'Could not save draft.');
     state.editingDraftId = data.id;
     $('status-card').classList.remove('hide');
+    if ($('sandbox-share-kit')) $('sandbox-share-kit').classList.add('hide');
     $('retry-all-btn').classList.add('hide');
     $('status-subtitle').textContent = 'Draft saved in SQLite database';
     $('status-list').innerHTML = `<div class="status-item"><div class="status-row"><strong>Draft #${data.id}</strong><span class="badge pending">Saved</span></div><div class="status-detail">Find it anytime under Publishing History → Saved drafts.</div></div>`;
     await loadHealth();
+  }
+
+  async function switchPublishingMode(mode) {
+    try {
+      const res = await fetch('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode })
+      });
+      if (res.ok) {
+        await Promise.all([loadConfig(), loadHealth()]);
+      }
+    } catch {
+      showError('Could not update publishing mode.');
+    }
   }
 
   // Config / Mode Modal
@@ -981,6 +1107,7 @@
       $('mode-pill').classList.toggle('live', isLive);
       $('mode-pill-text').textContent = isLive ? 'Live API Mode' : 'Sandbox Mode';
       $('sandbox-helper').classList.toggle('hide', isLive);
+      updateDeliveryModeBar();
 
       if (!isLive) {
         $('sim-fail-checks').innerHTML = Object.entries(PLATFORMS).map(([k, p]) => `
@@ -1129,7 +1256,7 @@
 
     $('config-modal-body').innerHTML = `
       <p style="margin-top:0;font-size:0.84rem;color:var(--ink-muted)">
-        Enter your <strong>profile handle or link</strong> for each platform so clicking <strong>Open ↗</strong> or <strong>Submit &amp; Publish</strong> opens your exact account directly.
+        Choose whether <strong>Submit &amp; Publish</strong> opens your profile with a copied caption (<strong>Sandbox</strong>) or directly posts your picture &amp; text to each account (<strong>Live</strong>).
       </p>
       <form id="config-form" class="cfg-form-grid">
         <div class="cfg-row focused">
@@ -1140,11 +1267,16 @@
               <option value="live" ${cfg.mode === 'live' ? 'selected' : ''}>Live (Official Platform APIs — posts directly)</option>
             </select>
           </div>
+          <div class="cfg-field" style="margin-top:10px">
+            <label for="cfg-base-url">Public Base URL (used for public image links on Instagram &amp; GMB)</label>
+            <input id="cfg-base-url" type="url" value="${esc(cfg.publicBaseUrl || '')}" placeholder="https://your-domain.com">
+          </div>
         </div>
         ${platformSections.map(sec => {
       const pMeta = cfg.platforms?.[sec.key] || {};
       const acct = getAccountInfo(sec.key);
       const isFocused = focusPlatform === sec.key;
+      const shouldOpenApi = isFocused || (cfg.mode === 'live' && !pMeta.configured);
       const savedProfile = fields[sec.urlEnv]?.isSet
         ? fields[sec.urlEnv].preview
         : (fields[sec.nameEnv]?.isSet ? fields[sec.nameEnv].preview : '');
@@ -1152,10 +1284,11 @@
             <div id="cfg-section-${sec.key}" class="cfg-row ${isFocused ? 'focused' : ''}">
               <div class="cfg-head">
                 <div style="display:flex;align-items:center;gap:8px">
+                  <div class="platform-icon ${PLATFORMS[sec.key].iconClass}" style="width:24px;height:24px;border-radius:7px">${PLATFORMS[sec.key].svg}</div>
                   <strong>${esc(PLATFORMS[sec.key].name)}</strong>
                   <a class="plat-link" href="${esc(acct.accountUrl)}" target="_blank" rel="noopener">Open ↗</a>
                 </div>
-                <span class="badge ${pMeta.configured ? 'success' : 'pending'}">${pMeta.configured ? 'Auto-API Ready' : 'Profile Link'}</span>
+                <span class="badge ${pMeta.configured ? 'success' : 'pending'}">${pMeta.configured ? 'Direct Photo API Ready' : 'Profile Link Only'}</span>
               </div>
               <div class="cfg-field">
                 <label for="cfg-profile-${sec.key}">Profile Handle or Link</label>
@@ -1171,30 +1304,15 @@
                   </button>
                 </div>
               ` : ''}
+              <details id="cfg-api-details-${sec.key}" class="sandbox-helper plat-api-details" ${shouldOpenApi ? 'open' : ''}>
+                <summary>${esc(PLATFORMS[sec.key].name)} Official API Credentials (${pMeta.configured ? 'Configured' : 'Setup required for Live'})</summary>
+                <div class="cfg-form-grid" style="margin-top:8px">
+                  ${sec.apiFields.map(field => renderInput(sec.key, field)).join('')}
+                </div>
+              </details>
             </div>
           `;
     }).join('')}
-
-        <details class="sandbox-helper">
-          <summary>Advanced: Automated Official API Posting (optional developer tokens)</summary>
-          <p class="sandbox-note">
-            Provide official API credentials below for each platform you want to auto-publish in <strong>Live</strong> mode.
-          </p>
-          <div class="cfg-form-grid">
-            <div class="cfg-field">
-              <label for="cfg-base-url">Public Base URL (needed by Instagram &amp; GMB APIs)</label>
-              <input id="cfg-base-url" type="url" value="${esc(cfg.publicBaseUrl || '')}" placeholder="https://your-domain.com">
-            </div>
-            ${platformSections.map(sec => `
-              <div class="cfg-row">
-                <div class="cfg-head"><strong>${esc(PLATFORMS[sec.key].name)} API</strong></div>
-                <div class="cfg-form-grid">
-                  ${sec.apiFields.map(field => renderInput(sec.key, field)).join('')}
-                </div>
-              </div>
-            `).join('')}
-          </div>
-        </details>
 
         <div class="modal-actions">
           <button type="button" id="cancel-config-btn" class="btn btn-secondary btn-sm">Cancel</button>
@@ -1245,8 +1363,8 @@
         if (state.config?.platforms?.[key]?.oauthReady) {
           window.location.href = sec.oauth.startUrl;
         } else {
-          const adv = document.querySelector('#config-form details.sandbox-helper');
-          if (adv) adv.open = true;
+          const det = $(`cfg-api-details-${key}`);
+          if (det) det.open = true;
           const focusEl = $(sec.oauth.focusInputId);
           if (focusEl) focusEl.focus();
         }
@@ -1406,6 +1524,8 @@
   $('filter-status').onchange = loadHistory;
 
   $('mode-pill').onclick = () => openConfigModal();
+  if ($('quick-mode-sandbox')) $('quick-mode-sandbox').onclick = () => switchPublishingMode('sandbox');
+  if ($('quick-mode-live')) $('quick-mode-live').onclick = () => switchPublishingMode('live');
   $('close-config-modal').onclick = () => $('config-modal').classList.add('hide');
   $('config-modal').onclick = e => {
     if (e.target === $('config-modal')) $('config-modal').classList.add('hide');
