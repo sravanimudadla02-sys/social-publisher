@@ -1,4 +1,4 @@
-node--check public / app.js(() => {
+(() => {
   const $ = id => document.getElementById(id);
 
   const PLATFORMS = {
