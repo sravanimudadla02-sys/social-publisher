@@ -664,6 +664,19 @@ def create_app(options: dict | None = None) -> Flask:
         except Exception as exc:
             return redirect(f'/?auth_error={quote(str(exc))}')
 
+    @app.route('/webhooks/meta', methods=['GET', 'POST'])
+    def meta_webhook():
+        if request.method == 'GET':
+            env = _effective_env(db, base_env)
+            expected = env.get('META_WEBHOOK_VERIFY_TOKEN') or ''
+            mode = request.args.get('hub.mode')
+            token = request.args.get('hub.verify_token') or ''
+            challenge = request.args.get('hub.challenge') or ''
+            if mode == 'subscribe' and expected and token == expected:
+                return challenge, 200, {'Content-Type': 'text/plain'}
+            return jsonify({'error': 'Invalid Meta webhook verify token.'}), 403
+        return jsonify({'ok': True}), 200
+
     @app.get('/api/templates')
     def list_templates():
         with db.connect() as conn:

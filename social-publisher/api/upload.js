@@ -1,5 +1,5 @@
-import { put } from '@vercel/blob';
-import { handleUpload } from '@vercel/blob/client';
+import { issueSignedToken, put } from '@vercel/blob';
+import { handleUpload, handleUploadPresigned } from '@vercel/blob/client';
 
 const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const ALLOWED_EXT_RE = /\.(jpe?g|png|webp)$/i;
@@ -19,11 +19,15 @@ function isAllowedImageName(pathname) {
 }
 
 export async function POST(request) {
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
+  const hasRwToken = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+  const hasOidc = Boolean(process.env.VERCEL_OIDC_TOKEN);
+  const webhookPublicKey = process.env.BLOB_WEBHOOK_PUBLIC_KEY || undefined;
+
+  if (!hasRwToken && !hasOidc) {
     return Response.json(
       {
         error:
-          'Vercel Blob is not configured (missing BLOB_READ_WRITE_TOKEN). Create or connect a Blob store in Vercel Project Settings → Storage.',
+          'Vercel Blob is not configured. Connect your Blob store in Vercel Project Settings → Storage (sets BLOB_READ_WRITE_TOKEN or VERCEL_OIDC_TOKEN + BLOB_WEBHOOK_PUBLIC_KEY).',
       },
       { status: 500 },
     );
@@ -31,14 +35,56 @@ export async function POST(request) {
 
   const contentType = (request.headers.get('content-type') || '').toLowerCase();
 
-  // Client-side direct upload flow (@vercel/blob/client -> handleUpload)
-  // Bypasses Vercel's ~4.5 MB serverless request body limit for large images.
+  // Client-side direct upload flow (bypasses Vercel's ~4.5 MB serverless request body limit)
   if (contentType.includes('application/json')) {
     try {
       const body = await request.json();
+
+      // If using OIDC without a static BLOB_READ_WRITE_TOKEN, use handleUploadPresigned + BLOB_WEBHOOK_PUBLIC_KEY
+      if (!hasRwToken && hasOidc) {
+        if (!webhookPublicKey) {
+          return Response.json(
+            {
+              error:
+                'BLOB_WEBHOOK_PUBLIC_KEY is not defined. Reconnect your Vercel Blob store or set BLOB_WEBHOOK_PUBLIC_KEY in Environment Variables.',
+            },
+            { status: 500 },
+          );
+        }
+        const jsonResponse = await handleUploadPresigned({
+          body,
+          request,
+          webhookPublicKey,
+          getSignedToken: async (pathname) => {
+            if (!isAllowedImageName(pathname)) {
+              throw new Error('Only JPG, PNG, or WebP images are allowed.');
+            }
+            const token = await issueSignedToken({
+              pathname,
+              operations: ['put'],
+              validUntil: Date.now() + 60 * 1000,
+            });
+            return {
+              token,
+              urlOptions: {
+                allowedContentTypes: ALLOWED_MIME_TYPES,
+                addRandomSuffix: true,
+                maximumSizeInBytes: MAX_CLIENT_UPLOAD_BYTES,
+              },
+            };
+          },
+          onUploadCompleted: async () => {
+            // URL is returned directly to the browser by @vercel/blob/client uploadPresigned().
+          },
+        });
+        return Response.json(jsonResponse);
+      }
+
+      // Standard static-token client upload flow using BLOB_READ_WRITE_TOKEN
       const jsonResponse = await handleUpload({
         body,
         request,
+        token: process.env.BLOB_READ_WRITE_TOKEN,
         onBeforeGenerateToken: async (pathname) => {
           if (!isAllowedImageName(pathname)) {
             throw new Error('Only JPG, PNG, or WebP images are allowed.');

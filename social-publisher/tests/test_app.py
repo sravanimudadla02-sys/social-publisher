@@ -515,6 +515,30 @@ class FlaskApiIntegrationTest(unittest.TestCase):
             )
             self.assertEqual(res_gmb['url'], 'https://g.co/post/auto')
 
+    def test_meta_webhook_verification_and_blob_mode_detection(self):
+        cfg_client = get_platform_config({'BLOB_READ_WRITE_TOKEN': 'rw_tok'})
+        self.assertTrue(cfg_client['blobUploadEnabled'])
+        self.assertEqual(cfg_client['blobUploadMode'], 'client')
+
+        cfg_presigned = get_platform_config({
+            'VERCEL_OIDC_TOKEN': 'oidc_tok',
+            'BLOB_WEBHOOK_PUBLIC_KEY': '-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----',
+        })
+        self.assertTrue(cfg_presigned['blobUploadEnabled'])
+        self.assertEqual(cfg_presigned['blobUploadMode'], 'presigned')
+        self.assertTrue(cfg_presigned['blobWebhookPublicKeySet'])
+
+        self.client.put('/api/config', json={'values': {'META_WEBHOOK_VERIFY_TOKEN': 'verify_123'}})
+        ok = self.client.get('/webhooks/meta?hub.mode=subscribe&hub.verify_token=verify_123&hub.challenge=998877')
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.get_data(as_text=True), '998877')
+
+        bad = self.client.get('/webhooks/meta?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=998877')
+        self.assertEqual(bad.status_code, 403)
+
+        evt = self.client.post('/webhooks/meta', json={'object': 'instagram', 'entry': []})
+        self.assertEqual(evt.status_code, 200)
+
 
 if __name__ == '__main__':
     unittest.main()

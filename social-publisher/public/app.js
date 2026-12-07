@@ -76,7 +76,7 @@
     imageOriginalName: null,
     imageUrl: null,
     isUploading: false,
-    config: { mode: 'sandbox', publicBaseUrl: '', isVercel: false, blobUploadEnabled: false, platforms: {}, fields: {} },
+    config: { mode: 'sandbox', publicBaseUrl: '', isVercel: false, blobUploadEnabled: false, blobUploadMode: 'none', platforms: {}, fields: {} },
     simulateFailures: new Set(),
     activeEmojiTab: Object.keys(EMOJI_CATEGORIES)[0],
     lastPublishPost: null,
@@ -505,9 +505,12 @@
 
       if (useBlobClient) {
         try {
-          const { upload } = await loadVercelBlobClient();
+          const { upload, uploadPresigned } = await loadVercelBlobClient();
           const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'image.jpg';
-          const blob = await upload(`media/${Date.now()}-${safeName}`, file, {
+          const uploader = state.config?.blobUploadMode === 'presigned' && typeof uploadPresigned === 'function'
+            ? uploadPresigned
+            : upload;
+          const blob = await uploader(`media/${Date.now()}-${safeName}`, file, {
             access: 'public',
             handleUploadUrl: '/api/upload',
             onUploadProgress: evt => {

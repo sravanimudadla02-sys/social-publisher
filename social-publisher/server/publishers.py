@@ -83,6 +83,7 @@ CONFIGURABLE_ENV_KEYS = [
     'META_PAGE_ID',
     'META_PAGE_TOKEN',
     'META_IG_USER_ID',
+    'META_WEBHOOK_VERIFY_TOKEN',
     'LINKEDIN_CLIENT_ID',
     'LINKEDIN_CLIENT_SECRET',
     'LINKEDIN_TOKEN',
@@ -99,6 +100,7 @@ SECRET_KEYS = {
     'IG_APP_SECRET',
     'IG_USER_TOKEN',
     'META_PAGE_TOKEN',
+    'META_WEBHOOK_VERIFY_TOKEN',
     'LINKEDIN_CLIENT_SECRET',
     'LINKEDIN_TOKEN',
     'GOOGLE_CLIENT_SECRET',
@@ -274,11 +276,18 @@ def get_platform_config(env: dict) -> dict:
             'preview': mask_value(key, val),
         }
 
+    has_rw = bool(env.get('BLOB_READ_WRITE_TOKEN'))
+    has_oidc = bool(env.get('VERCEL_OIDC_TOKEN'))
+    has_webhook_key = bool(env.get('BLOB_WEBHOOK_PUBLIC_KEY'))
+    blob_mode = 'client' if has_rw else ('presigned' if (has_oidc and has_webhook_key) else 'none')
+
     return {
         'mode': mode,
         'publicBaseUrl': public_base_url,
         'isVercel': bool(env.get('VERCEL') or os.environ.get('VERCEL')),
-        'blobUploadEnabled': bool(env.get('BLOB_READ_WRITE_TOKEN')),
+        'blobUploadEnabled': has_rw or has_oidc,
+        'blobUploadMode': blob_mode,
+        'blobWebhookPublicKeySet': has_webhook_key,
         'platforms': platforms,
         'fields': fields,
     }
